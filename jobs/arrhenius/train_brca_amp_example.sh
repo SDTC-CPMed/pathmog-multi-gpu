@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-#SBATCH -A naiss2026-4-2046-gpu
 #SBATCH -p gpu
 #SBATCH --gpus=4
 #SBATCH -t 24:00:00
@@ -7,8 +6,9 @@
 #SBATCH -o pathmog-brca-amp-%j.out
 #SBATCH -e pathmog-brca-amp-%j.err
 
-# Example BRCA CV with optional AMP + accumulation (defaults match historical: amp=off, accum=4).
-# Requires git-synced code with --amp / --accumulation-steps.
+# Example BRCA CV with optional AMP + accumulation.
+# Defaults: AMP=bf16 (GH200), ACCUMULATION_STEPS=4. Set AMP=off for full precision.
+# Pass the allocation at submit time: sbatch -A <project> jobs/arrhenius/train_brca_amp_example.sh
 #
 #   export MOGHET_ROOT=/path/to/pathmog-multi-gpu/moghet
 #   export PATHMOG_VENV=/path/to/pathmog-venv   # optional

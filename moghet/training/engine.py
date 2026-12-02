@@ -55,11 +55,66 @@ def train_one_epoch(
     valid_batches = 0
     optimizer.zero_grad(set_to_none=True)
 
-    amp_enabled, amp_dtype, _ = _resolve_amp(amp, device)
-    use_scaler = scaler is not None and amp == "fp16" and amp_enabled
+    amp_enabled, amp_dtype, needs_scaler = _resolve_amp(amp, device)
+    # needs_scaler is true only for fp16 on CUDA. Compare the normalized mode
+    # from _resolve_amp so "FP16" is not treated as a different algorithm.
+    use_scaler = scaler is not None and needs_scaler
 
     use_tqdm = verbosity >= 2
     iterator = tqdm(loader, desc="Training", leave=False) if use_tqdm else loader
+
+    from .loss import cox_loss
+
+    def _step_accumulated(loss_value, batch_index):
+        if use_scaler:
+            scaler.unscale_(optimizer)
+
+        valid_gradients = True
+        total_norm = 0.0
+        param_count = 0
+        for param in model.parameters():
+            if param.grad is not None:
+                param_norm = param.grad.data.norm(2)
+                total_norm += param_norm.item() ** 2
+                param_count += 1
+                if torch.isnan(param.grad).any() or torch.isinf(param.grad).any():
+                    log(verbosity, "Warning: NaN/Inf gradients zeroed", min_level=2)
+                    param.grad.data.zero_()
+                    valid_gradients = False
+
+        if param_count > 0:
+            total_norm = total_norm ** (1.0 / 2)
+            max_grad_norm = 1.0
+            if total_norm > max_grad_norm:
+                log(
+                    verbosity,
+                    f"Batch {batch_index}: Gradient clipped, norm={total_norm:.4f}",
+                    min_level=3,
+                )
+                torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
+            if batch_index % 10 == 0:
+                log(
+                    verbosity,
+                    f"Batch {batch_index}: Loss={loss_value.item():.4f}, Grad={total_norm:.4f}",
+                    min_level=3,
+                )
+
+        if valid_gradients and param_count > 0:
+            if use_scaler:
+                scaler.step(optimizer)
+                scaler.update()
+            else:
+                optimizer.step()
+        elif use_scaler:
+            scaler.update()
+        optimizer.zero_grad(set_to_none=True)
+
+    # Count successful micro-batches, not raw loader indices. A skipped
+    # mini-batch (no events, NaN loss, empty collate) must not swallow a
+    # pending optimizer step or drop the tail of the epoch.
+    accum_count = 0
+    last_loss = None
+    last_index = 0
 
     for i, batch_data in enumerate(iterator):
         if batch_data is None:
@@ -84,18 +139,18 @@ def train_one_epoch(
             log(verbosity, f"Warning: Batch {i} event has NaN/Inf", min_level=2)
             event = torch.nan_to_num(event, nan=0.0, posinf=1.0, neginf=0.0)
 
-        from .loss import cox_loss
-
         with torch.autocast(
             device_type=device.type, dtype=amp_dtype, enabled=amp_enabled
         ):
             risk_scores = model(graphs_batch, clinical_features)
 
-            if torch.isnan(risk_scores).any():
-                log(verbosity, f"Warning: NaN risk_scores in batch {i}; skipping", min_level=2)
-                continue
+        if torch.isnan(risk_scores).any():
+            log(verbosity, f"Warning: NaN risk_scores in batch {i}; skipping", min_level=2)
+            continue
 
-            loss = cox_loss(risk_scores, time, event)
+        # Cox partial likelihood in float32, outside autocast. bf16 has too
+        # few mantissa bits for a stable log-sum-exp over the risk set.
+        loss = cox_loss(risk_scores.float(), time.float(), event.float())
 
         if torch.isnan(loss) or torch.isinf(loss):
             log(verbosity, f"Warning: Batch {i} loss is NaN/Inf", min_level=2)
@@ -106,57 +161,15 @@ def train_one_epoch(
             log(verbosity, f"Warning: Batch {i} loss is non-positive: {loss.item()}", min_level=3)
             continue
 
-        if loss.item() > 0 and not torch.isnan(loss) and not torch.isinf(loss):
-            loss = loss / accumulation_steps
-            if use_scaler:
-                scaler.scale(loss).backward()
-            else:
-                loss.backward()
+        loss = loss / accumulation_steps
+        if use_scaler:
+            scaler.scale(loss).backward()
+        else:
+            loss.backward()
 
-        if (i + 1) % accumulation_steps == 0 or (i + 1) == len(loader):
-            if use_scaler:
-                scaler.unscale_(optimizer)
-
-            valid_gradients = True
-            total_norm = 0.0
-            param_count = 0
-            for param in model.parameters():
-                if param.grad is not None:
-                    param_norm = param.grad.data.norm(2)
-                    total_norm += param_norm.item() ** 2
-                    param_count += 1
-                    if torch.isnan(param.grad).any() or torch.isinf(param.grad).any():
-                        log(verbosity, "Warning: NaN/Inf gradients zeroed", min_level=2)
-                        param.grad.data.zero_()
-                        valid_gradients = False
-
-            if param_count > 0:
-                total_norm = total_norm ** (1.0 / 2)
-                max_grad_norm = 1.0
-                if total_norm > max_grad_norm:
-                    log(
-                        verbosity,
-                        f"Batch {i}: Gradient clipped, norm={total_norm:.4f}",
-                        min_level=3,
-                    )
-                    torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
-                if i % 10 == 0:
-                    log(
-                        verbosity,
-                        f"Batch {i}: Loss={loss.item():.4f}, Grad={total_norm:.4f}",
-                        min_level=3,
-                    )
-
-            if valid_gradients and param_count > 0:
-                if use_scaler:
-                    scaler.step(optimizer)
-                    scaler.update()
-                else:
-                    optimizer.step()
-            elif use_scaler:
-                scaler.update()
-            optimizer.zero_grad(set_to_none=True)
-
+        accum_count += 1
+        last_loss = loss
+        last_index = i
         total_loss += loss.item()
         valid_batches += 1
 
@@ -167,6 +180,13 @@ def train_one_epoch(
                     "avg_loss": f"{total_loss / max(valid_batches, 1):.4f}",
                 }
             )
+
+        if accum_count >= accumulation_steps:
+            _step_accumulated(last_loss, last_index)
+            accum_count = 0
+
+    if accum_count > 0 and last_loss is not None:
+        _step_accumulated(last_loss, last_index)
 
     avg_loss = total_loss / max(valid_batches, 1)
     log(
@@ -194,7 +214,7 @@ def evaluate(
     all_risk_scores, all_times, all_events = [], [], []
     all_patient_ids = []
 
-    amp_enabled, amp_dtype, _ = _resolve_amp(amp, device)
+    amp_enabled, amp_dtype, _needs_scaler = _resolve_amp(amp, device)
 
     use_tqdm = verbosity >= 2
     iterator = tqdm(loader, desc="Evaluating", leave=False) if use_tqdm else loader
@@ -227,6 +247,9 @@ def evaluate(
                 device_type=device.type, dtype=amp_dtype, enabled=amp_enabled
             ):
                 risk_scores = model(graphs_batch, clinical_features)
+
+            # NumPy rejects bfloat16 (TypeError on .numpy() under --amp bf16).
+            risk_scores = risk_scores.float()
 
             if torch.isnan(risk_scores).any():
                 log(verbosity, "Warning: NaN risk_scores in eval; replaced with 0", min_level=2)

@@ -23,7 +23,15 @@ class HierarchicalGNNExplainer:
     - 将解释结果保存到数据集特定的目录
     - 支持批量处理多个数据集
     """
-    def __init__(self, model, dataset_name: Optional[str] = None, project_root: Optional[str] = None):
+    def __init__(
+        self,
+        model,
+        dataset_name: Optional[str] = None,
+        project_root: Optional[str] = None,
+        idx_to_pathway_id: Optional[Dict] = None,
+        idx_to_gene_id: Optional[Dict] = None,
+        idx_to_patient_id: Optional[Dict] = None,
+    ):
         """
         初始化解释器
         
@@ -31,10 +39,22 @@ class HierarchicalGNNExplainer:
             model: 训练好的HierarchicalGNNModel模型
             dataset_name: 数据集名称 (BRCA, LUAD等)
             project_root: 项目根目录路径
+            idx_to_pathway_id: optional index -> pathway id map. Used when the
+                caller already loaded id_mappings (explain_run) and does not
+                pass dataset_name/project_root.
+            idx_to_gene_id: optional index -> gene id map
+            idx_to_patient_id: optional index -> patient id map
         """
         self.model = model
         self.dataset_name = dataset_name
         self.project_root = project_root
+        # Always present. explain_full_forward indexes these maps; constructing
+        # HierarchicalGNNExplainer(model) without a dataset used to raise
+        # AttributeError on the first patient.
+        self.id_mappings = {}
+        self.idx_to_patient_id = dict(idx_to_patient_id or {})
+        self.idx_to_gene_id = dict(idx_to_gene_id or {})
+        self.idx_to_pathway_id = dict(idx_to_pathway_id or {})
         
         # 如果指定了数据集，设置相关路径
         if dataset_name and project_root:
@@ -519,8 +539,10 @@ class HierarchicalGNNExplainer:
         x_dense, mask = to_dense_batch(x, batch_map, max_num_nodes=max_num_nodes)
         
         attention_scores = self.model.intra_pathway_pooling.attention_net(x_dense)
-        attention_scores[~mask] = -1e9
-        attention_weights = F.softmax(attention_scores, dim=1)
+        # Match AttentionPooling: clamp, then mask in float32. -1e9 overflows float16.
+        scores_f = torch.clamp(attention_scores.float(), min=-10.0, max=10.0)
+        scores_f = scores_f.masked_fill(~mask.unsqueeze(-1), -1e9)
+        attention_weights = F.softmax(scores_f, dim=1).to(dtype=attention_scores.dtype)
         return attention_weights, mask
 
     @torch.no_grad()
@@ -542,8 +564,9 @@ class HierarchicalGNNExplainer:
         x_dense, mask = to_dense_batch(path_vectors, batch_map, max_num_nodes=max_num_nodes)
         
         attention_scores = self.model.inter_pathway_pooling.attention_net(x_dense)
-        attention_scores[~mask] = -1e9
-        attention_weights = F.softmax(attention_scores, dim=1)
+        scores_f = torch.clamp(attention_scores.float(), min=-10.0, max=10.0)
+        scores_f = scores_f.masked_fill(~mask.unsqueeze(-1), -1e9)
+        attention_weights = F.softmax(scores_f, dim=1).to(dtype=attention_scores.dtype)
         return attention_weights, mask
 
     @torch.no_grad()
@@ -626,10 +649,14 @@ class HierarchicalGNNExplainer:
         final_vector = torch.cat([patient_omics_vector, patient_clinical_vector], dim=1)
         risk_score = self.model.survival_head(final_vector)
 
-        # 获取通路和基因的标准名称
+        # 获取通路和基因的标准名称. Keys are pathway indices, not batch positions.
         pathway_names = []
-        for i in range(path_vectors.shape[0]):
-            pathway_name = self.idx_to_pathway_id.get(i, f"通路{i}")
+        raw_indices = pathway_indices_in_batch.detach().cpu().tolist()
+        for pidx in raw_indices:
+            key = int(pidx)
+            pathway_name = self.idx_to_pathway_id.get(key)
+            if pathway_name is None:
+                pathway_name = self.idx_to_pathway_id.get(str(key), f"通路{key}")
             pathway_names.append(pathway_name)
         
         return {

@@ -402,11 +402,19 @@ def train_one_fold(
     checkpoint_file = osp.join(fold_output_dir, "checkpoint.pt")
     best_model_file = osp.join(fold_output_dir, "best_model.pt")
 
+    amp_mode = (config.get("amp") or "off").lower()
+    scaler = None
+    if amp_mode == "fp16" and device.type == "cuda":
+        scaler = torch.amp.GradScaler("cuda")
+
     if resume and osp.exists(checkpoint_file):
         checkpoint = torch.load(checkpoint_file, map_location=device, weights_only=False)
         model.load_state_dict(checkpoint["model_state_dict"])
         if checkpoint.get("optimizer_state_dict") is not None:
             optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
+        scaler_state = checkpoint.get("scaler_state_dict")
+        if scaler is not None and scaler_state:
+            scaler.load_state_dict(scaler_state)
         start_epoch = int(checkpoint["epoch"])
         best_val_c_index = float(checkpoint["best_val_c_index"])
         best_val_auc = float(checkpoint["best_val_auc"])
@@ -419,10 +427,6 @@ def train_one_fold(
             min_level=0,
         )
 
-    amp_mode = config.get("amp", "off")
-    scaler = None
-    if amp_mode == "fp16" and device.type == "cuda":
-        scaler = torch.amp.GradScaler("cuda")
     log(
         verbosity,
         f"[Fold {fold}] amp={amp_mode} accumulation_steps={config['accumulation_steps']}",
@@ -485,6 +489,7 @@ def train_one_fold(
                 "best_val_auc": best_val_auc,
                 "best_epoch": best_epoch,
                 "early_stopping_counter": early_stopping_counter,
+                "scaler_state_dict": None if scaler is None else scaler.state_dict(),
             },
             checkpoint_file,
         )

@@ -23,6 +23,7 @@ import json
 import os
 import os.path as osp
 import sys
+import warnings
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
@@ -131,6 +132,18 @@ def fit_preprocessor(clinical_df: pd.DataFrame, train_ids: List[str]) -> ColumnT
     return pre
 
 
+def features_for_patients(pre, clinical_df: pd.DataFrame, patient_ids: List[str]) -> Dict[str, np.ndarray]:
+    """Transform clinical rows for ``patient_ids``.
+
+    An empty id list (``--max-patients 0`` or no overlap with the clinical
+    index) must not be passed to ``ColumnTransformer.transform``.
+    """
+    if not patient_ids:
+        return {}
+    feats = pre.transform(clinical_df.loc[list(patient_ids)])
+    return {pid: row for pid, row in zip(patient_ids, feats)}
+
+
 def load_id_maps(data_dir: str):
     with open(osp.join(data_dir, "id_mappings.json")) as f:
         maps = json.load(f)
@@ -160,14 +173,26 @@ def load_id_maps(data_dir: str):
 
 
 def get_fold_dirs(results_dir: str) -> List[str]:
-    folds = []
-    for i in range(1, 100):
-        d = osp.join(results_dir, f"fold_{i}")
-        if osp.exists(osp.join(d, "best_model.pt")):
-            folds.append(d)
+    """Return fold directories that contain ``best_model.pt``.
+
+    Do not stop at the first gap. A multi-GPU run can finish ``fold_3``
+    before ``fold_2``; breaking on the first missing fold would drop the
+    later completed folds from the average.
+    """
+    found = []
+    for name in os.listdir(results_dir):
+        if not name.startswith("fold_"):
+            continue
+        suffix = name.split("_", 1)[1]
+        if not suffix.isdigit():
+            continue
+        fold_dir = osp.join(results_dir, name)
+        if osp.exists(osp.join(fold_dir, "best_model.pt")):
+            found.append((int(suffix), fold_dir))
         else:
-            break
-    return folds
+            print(f"Warning: {name} has no best_model.pt; skipping")
+    found.sort(key=lambda item: item[0])
+    return [fold_dir for _, fold_dir in found]
 
 
 def patient_ids_for_fold(
@@ -199,19 +224,24 @@ def explain_patients(
     pathway_sum = np.zeros(num_pathways, dtype=np.float64)
     pathway_count = np.zeros(num_pathways, dtype=np.float64)
     records = []
+    n_missing = 0
+    n_empty = 0
 
     for pid in tqdm(patient_ids, desc="patients", leave=False):
         pt_path = osp.join(graphs_dir, f"{pid}.pt")
         if not osp.exists(pt_path):
+            n_missing += 1
             continue
         pkg = torch.load(pt_path, map_location="cpu", weights_only=False)
         if not isinstance(pkg, dict) or "intra_pathway_graphs" not in pkg:
+            n_empty += 1
             continue
         feat = features_dict[pid]
         pkg["clinical_features"] = torch.tensor(feat, dtype=torch.float32).unsqueeze(0)
 
         batch = hierarchical_collate_fn([pkg])
         if batch is None:
+            n_empty += 1
             continue
         graphs = batch["graphs_batch"].to(device)
         clinical = batch["clinical_features"].to(device)
@@ -248,6 +278,7 @@ def explain_patients(
                     "pathway_idx": int(pidx),
                     "gene_local_idx": best,
                     "attention": float(local_vals[best]),
+                    "n_genes": int(local_vals.size),
                 }
             )
 
@@ -262,13 +293,38 @@ def explain_patients(
             }
         )
 
-    mean = np.divide(
-        pathway_sum,
-        np.maximum(pathway_count, 1.0),
-        out=np.zeros_like(pathway_sum),
-        where=pathway_count > 0,
-    )
+    if n_missing or n_empty:
+        print(
+            f"Warning: skipped patients missing_graphs={n_missing} empty_or_unreadable={n_empty}"
+        )
+
+    # Unseen pathways stay NaN so a fold that never observed them does not
+    # pull the cross-fold mean toward 0.
+    mean = np.full(num_pathways, np.nan, dtype=np.float64)
+    np.divide(pathway_sum, pathway_count, out=mean, where=pathway_count > 0)
     return mean, records
+
+
+def rank_gene_hits(gdf: pd.DataFrame) -> pd.DataFrame:
+    """Aggregate per-pathway top-gene hits without small-pathway bias.
+
+    Softmax attention is at least about ``1 / n_genes``, so sorting on raw
+    mean attention ranks a one-off hit in a 2-gene pathway (attention >= 0.5)
+    above a gene that is selected repeatedly in a large pathway. Rank by
+    lift over that uniform baseline, weighted by how often the gene is hit.
+    """
+    grouped = gdf.groupby(["pathway_id", "pathway_name", "gene"], as_index=False).agg(
+        mean_attention=("attention", "mean"),
+        std_attention=("attention", "std"),
+        n=("attention", "count"),
+        n_genes=("n_genes", "max"),
+    )
+    uniform = 1.0 / grouped["n_genes"].clip(lower=1).astype(float)
+    grouped["lift"] = grouped["mean_attention"] / uniform
+    grouped["rank_score"] = grouped["lift"] * np.log1p(grouped["n"].astype(float))
+    return grouped.sort_values(
+        ["rank_score", "n", "mean_attention"], ascending=False
+    ).reset_index(drop=True)
 
 
 def main():
@@ -309,7 +365,7 @@ def main():
             raise FileNotFoundError(p)
 
     clinical_df = pd.read_csv(clinical_path, index_col=0)
-    pathway_idx_to_id, _, pathway_names, structures = load_id_maps(data_dir)
+    pathway_idx_to_id, gene_idx_to_id, pathway_names, structures = load_id_maps(data_dir)
 
     fold_dirs = get_fold_dirs(results_dir)
     if not fold_dirs:
@@ -339,9 +395,15 @@ def main():
         patient_ids = patient_ids_for_fold(
             split, args.patients, clinical_df.index, args.max_patients
         )
-        feats = pre.transform(clinical_df.loc[patient_ids])
-        features_dict = {pid: f for pid, f in zip(patient_ids, feats)}
-        print(f"  patients={len(patient_ids)} clinical_dim={feats.shape[1]}")
+        if not patient_ids:
+            print(f"  no patients; skipping {fold_name}")
+            all_fold_summaries.append(
+                {"fold": fold_name, "n_patients": 0, "mean_risk": None}
+            )
+            continue
+        features_dict = features_for_patients(pre, clinical_df, patient_ids)
+        clinical_dim = int(next(iter(features_dict.values())).shape[0])
+        print(f"  patients={len(patient_ids)} clinical_dim={clinical_dim}")
 
         model = HierarchicalGNNModel(
             metadata=params["metadata"],
@@ -361,7 +423,11 @@ def main():
         model.load_state_dict(state)
         model.to(device)
         model.eval()
-        explainer = HierarchicalGNNExplainer(model)
+        explainer = HierarchicalGNNExplainer(
+            model,
+            idx_to_pathway_id=pathway_idx_to_id,
+            idx_to_gene_id=gene_idx_to_id,
+        )
 
         mean_path, records = explain_patients(
             model,
@@ -406,6 +472,7 @@ def main():
                         "pathway_name": pathway_names.get(pid, pid),
                         "gene": gname,
                         "attention": g["attention"],
+                        "n_genes": g.get("n_genes", 1),
                     }
                 )
         if gene_rows:
@@ -417,13 +484,42 @@ def main():
         if device.type == "cuda":
             torch.cuda.empty_cache()
 
+    pathway_csv = osp.join(out_dir, "pathway_importance_fold_mean.csv")
+    if not fold_pathway_means:
+        pd.DataFrame(
+            columns=[
+                "pathway_idx",
+                "pathway_id",
+                "pathway_name",
+                "mean_attention",
+                "std_attention",
+                "n_folds",
+            ]
+        ).to_csv(pathway_csv, index=False)
+        summary = {
+            "results_dir": results_dir,
+            "data_dir": data_dir,
+            "patients_mode": args.patients,
+            "max_patients": args.max_patients,
+            "folds": all_fold_summaries,
+            "top_pathways": [],
+        }
+        with open(osp.join(out_dir, "summary.json"), "w") as f:
+            json.dump(summary, f, indent=2)
+        print("No patients explained; wrote empty outputs")
+        print(f"Done. Output dir: {out_dir}")
+        return
+
     stacked = np.stack(fold_pathway_means, axis=0)
-    mean_pathway = stacked.mean(axis=0)
-    std_pathway = stacked.std(axis=0)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", category=RuntimeWarning)
+        mean_pathway = np.nanmean(stacked, axis=0)
+        std_pathway = np.nanstd(stacked, axis=0)
 
     rows = []
     for idx, (m, s) in enumerate(zip(mean_pathway, std_pathway)):
         pid = pathway_idx_to_id.get(idx, f"pathway_{idx}")
+        observed = int(np.sum(np.isfinite(stacked[:, idx])))
         rows.append(
             {
                 "pathway_idx": idx,
@@ -431,14 +527,13 @@ def main():
                 "pathway_name": pathway_names.get(pid, pid),
                 "mean_attention": float(m),
                 "std_attention": float(s),
-                "n_folds": len(fold_pathway_means),
+                "n_folds": observed,
             }
         )
     pathway_df = pd.DataFrame(rows).sort_values("mean_attention", ascending=False)
-    pathway_csv = osp.join(out_dir, "pathway_importance_fold_mean.csv")
     pathway_df.to_csv(pathway_csv, index=False)
 
-    topk = pathway_df.head(args.topk)
+    topk = pathway_df.dropna(subset=["mean_attention"]).head(args.topk)
     print(f"\n=== Top {args.topk} pathways (mean attention over folds) ===")
     for i, r in enumerate(topk.itertuples(index=False), 1):
         print(
@@ -464,17 +559,15 @@ def main():
     gene_parts = [p for p in gene_parts if osp.exists(p)]
     if gene_parts:
         gdf = pd.concat([pd.read_csv(p) for p in gene_parts], ignore_index=True)
-        gene_agg = (
-            gdf.groupby(["pathway_id", "pathway_name", "gene"], as_index=False)["attention"]
-            .agg(mean_attention="mean", std_attention="std", n="count")
-            .sort_values("mean_attention", ascending=False)
-        )
+        if "n_genes" not in gdf.columns:
+            gdf["n_genes"] = 1
+        gene_agg = rank_gene_hits(gdf)
         gene_agg.to_csv(osp.join(out_dir, "gene_importance_aggregated.csv"), index=False)
         print(f"\n=== Top {args.topk} genes (aggregated top-per-pathway hits) ===")
         for i, r in enumerate(gene_agg.head(args.topk).itertuples(index=False), 1):
             print(
                 f"{i:2d}. {r.gene} in {r.pathway_name} ({r.pathway_id}): "
-                f"{r.mean_attention:.4f} (n={int(r.n)})"
+                f"{r.mean_attention:.4f} lift={r.lift:.2f} (n={int(r.n)})"
             )
 
     print(f"\nWrote: {pathway_csv}")

@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-#SBATCH -A naiss2026-4-2046-gpu
 #SBATCH -p gpu
 #SBATCH --gpus=1
 #SBATCH -t 12:00:00
@@ -8,7 +7,8 @@
 #SBATCH -e explain-exp004-%j.err
 
 # Explain a finished CV run (default: BRCA exp004).
-# Paths are NOT hardcoded: set env vars or rely on defaults relative to MOGHET_ROOT.
+# Paths come from MOGHET_ROOT / PATHMOG_VENV. Pass the allocation at submit time:
+#   sbatch -A <project> jobs/arrhenius/explain_exp004.sh
 #
 # Workflow: git pull on the cluster clone, then from any cwd:
 #   export MOGHET_ROOT=/path/to/pathmog-multi-gpu/moghet
