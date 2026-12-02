@@ -113,7 +113,14 @@ DATASET_CONFIGS = {
         "mutation_file": "LGG_mc3_gene_level.txt",
         "cnv_file": "Gistic2_CopyNumber_Gistic2_all_thresholded.by_genes",
         "clinical_file": "TCGA.LGG.sampleMap_LGG_clinicalMatrix"
-    }
+    },
+    "PRAD": {  # Prostate Adenocarcinoma (UCSC Xena filenames)
+        "expression_file": "TCGA.PRAD.HiSeqV2",
+        "mutation_file": "PRAD_mc3_gene_level.txt",
+        "cnv_file": "TCGA.PRAD.Gistic2_thresholded",
+        "clinical_file": "TCGA.PRAD.clinicalMatrix",
+        "survival_file": "PRAD_survival.txt",
+    },
 }
 
 # 配置日志
@@ -606,6 +613,37 @@ class DataPreparation:
             # 不再过滤患者，保留所有临床数据中的患者
             logger.info(f"临床数据中有 {len(self.clinical_data)} 个患者")
 
+            # Prefer curated Xena survival file when configured (e.g. PRAD_survival.txt)
+            self.survival_data = None
+            survival_name = self.config.get("survival_file")
+            if survival_name:
+                surv_path = self.raw_data_dir / survival_name
+                if surv_path.exists():
+                    logger.info(f"加载独立生存数据文件: {surv_path}")
+                    surv_df = pd.read_csv(surv_path, sep="\t")
+                    if "_PATIENT" in surv_df.columns:
+                        surv_df = surv_df.set_index("_PATIENT")
+                    elif "sample" in surv_df.columns:
+                        surv_df = surv_df.set_index("sample")
+                    surv_df.index = [self._standardize_patient_id(pid) for pid in surv_df.index]
+                    surv_df = surv_df[~surv_df.index.duplicated(keep="first")]
+                    if {"OS", "OS.time"}.issubset(surv_df.columns):
+                        valid = surv_df[["OS", "OS.time"]].copy()
+                        valid["OS"] = pd.to_numeric(valid["OS"], errors="coerce")
+                        valid["OS.time"] = pd.to_numeric(valid["OS.time"], errors="coerce")
+                        valid = valid.dropna(subset=["OS", "OS.time"])
+                        valid = valid[valid["OS.time"] > 0]
+                        if len(valid) > 0:
+                            self.survival_data = valid
+                            logger.info(
+                                f"从 {survival_name} 加载 {len(valid)} 条生存记录 "
+                                f"(events={(valid['OS'] == 1).sum()}, censored={(valid['OS'] == 0).sum()})"
+                            )
+                    else:
+                        logger.warning(f"{survival_name} 缺少 OS / OS.time 列")
+                else:
+                    logger.warning(f"未找到配置的生存文件: {surv_path}")
+
             # 数据集特定的生存数据列名映射
             survival_column_mapping = {
                 "BRCA": {
@@ -645,7 +683,9 @@ class DataPreparation:
             
             # 对于所有数据集都使用通用的生存数据处理逻辑
             # 不再使用简单的单列提取方法，因为TCGA数据需要根据vital_status来选择时间列
-            if False:  # 禁用简单方法
+            if self.survival_data is not None and len(self.survival_data) > 0:
+                logger.info("已使用独立生存文件，跳过从临床矩阵提取生存数据")
+            elif False:  # 禁用简单方法
                 pass
             else:
                 # 尝试更灵活的生存数据处理
@@ -1060,6 +1100,18 @@ class DataPreparation:
                 'motor_movement_changes',  # 运动功能变化
                 'karnofsky_performance_score'  # 卡氏评分
             ]
+        elif self.dataset_name == "PRAD":
+            # Prostate adenocarcinoma — no survival/outcome columns (leakage)
+            selected_features = [
+                'age_at_initial_pathologic_diagnosis',
+                'gender',
+                'pathologic_T',
+                'pathologic_N',
+                'gleason_score',
+                'psa_value',
+                'residual_tumor',
+                'zone_of_origin',
+            ]
         else:
             # 默认特征选择（通用）
             selected_features = [
@@ -1295,6 +1347,14 @@ class DataPreparation:
             
             # 保存临床特征
             clinical_features_filtered.to_csv(self.processed_data_dir / output_filename)
+            # build_hetero_graph expects patient_clinical_features.csv
+            link_path = self.processed_data_dir / "patient_clinical_features.csv"
+            if link_path.exists() or link_path.is_symlink():
+                link_path.unlink()
+            try:
+                link_path.symlink_to(output_filename)
+            except OSError:
+                clinical_features_filtered.to_csv(link_path)
         else:
             logger.warning("没有临床特征数据可用，无法保存patient_clinical_features.csv")
         
