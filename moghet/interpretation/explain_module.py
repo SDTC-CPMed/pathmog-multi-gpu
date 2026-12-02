@@ -519,11 +519,6 @@ class HierarchicalGNNExplainer:
         x_dense, mask = to_dense_batch(x, batch_map, max_num_nodes=max_num_nodes)
         
         attention_scores = self.model.intra_pathway_pooling.attention_net(x_dense)
-        # ====== 调试输出 attention_scores ======
-        print('attention_scores shape:', attention_scores.shape)
-        for i in range(min(attention_scores.shape[0], 5)):  # 只显示前5个通路
-            pathway_name = self.idx_to_pathway_id.get(i, f"通路{i}")
-            print(f'{pathway_name} attention_scores: min={attention_scores[i].min().item()}, max={attention_scores[i].max().item()}, mean={attention_scores[i].mean().item()}')
         attention_scores[~mask] = -1e9
         attention_weights = F.softmax(attention_scores, dim=1)
         return attention_weights, mask

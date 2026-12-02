@@ -27,6 +27,8 @@ Examples
   python -m training.train_multi_gpu --dataset BRCA --num-gpus 4
   python -m training.train_multi_gpu --dataset BRCA --num-gpus 2 --batch-size 6 \\
       --verbosity quiet --resume --patience 10
+  python -m training.train_multi_gpu --dataset BRCA --num-gpus 4 --amp bf16 \\
+      --accumulation-steps 4 --batch-size 48
 """
 
 from __future__ import annotations
@@ -210,6 +212,19 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--n-folds", type=int, default=5, help="Number of CV folds")
     parser.add_argument("--patience", type=int, default=20, help="Early-stopping patience")
     parser.add_argument(
+        "--accumulation-steps",
+        type=int,
+        default=4,
+        help="Gradient accumulation steps (default 4; effective batch ≈ batch-size × this)",
+    )
+    parser.add_argument(
+        "--amp",
+        type=str,
+        default="off",
+        choices=["off", "bf16", "fp16"],
+        help="Mixed precision: off (default), bf16 (recommended on GH200), or fp16",
+    )
+    parser.add_argument(
         "--num-gpus",
         type=int,
         default=4,
@@ -261,6 +276,13 @@ def main() -> None:
     log(verbosity, f"Visible CUDA devices: {_available_cuda_count()}", min_level=0)
     log(verbosity, f"Verbosity: {args.verbosity} ({verbosity})", min_level=0)
     log(verbosity, f"Resume: {args.resume}", min_level=0)
+    log(verbosity, f"AMP: {args.amp}", min_level=0)
+    log(
+        verbosity,
+        f"Accumulation steps: {args.accumulation_steps} "
+        f"(effective batch ≈ {args.batch_size * args.accumulation_steps})",
+        min_level=0,
+    )
     if args.smoke_test:
         log(verbosity, "Smoke-test mode: ON", min_level=0)
     log(verbosity, "=" * 70, min_level=0)
@@ -276,6 +298,8 @@ def main() -> None:
         patience=args.patience,
         smoke_test=args.smoke_test,
         output_suffix=args.output_suffix,
+        accumulation_steps=args.accumulation_steps,
+        amp=args.amp,
     )
     os.makedirs(config["output_dir"], exist_ok=True)
 
