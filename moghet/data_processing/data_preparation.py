@@ -130,6 +130,26 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
+
+def _write_real_csv(path: Path, frame: pd.DataFrame) -> None:
+    """Write ``frame`` to ``path`` as a regular file.
+
+    ``DataFrame.to_csv`` follows symlinks. Removing a link first keeps a
+    raw clinical table from being overwritten when the model-facing CSV
+    is updated later.
+
+    Parameters
+    ----------
+    path : Path
+        Destination CSV path.
+    frame : pd.DataFrame
+        Table to write.
+    """
+    if path.is_symlink():
+        path.unlink()
+    frame.to_csv(path)
+
+
 class DataPreparation:
     """数据准备类，用于处理和生成异构图所需的所有表格数据"""
     
@@ -444,6 +464,55 @@ class DataPreparation:
                 return '-'.join(parts[:3])
         
         return patient_id
+
+    def _parse_independent_survival(self, surv_df: pd.DataFrame):
+        """Filter invalid OS rows, then keep the first row per patient.
+
+        Xena survival tables have one row per sample. Deduplicating on the
+        patient id before dropping missing or non-positive follow-up keeps
+        a bad first sample and throws away a later valid one.
+
+        Parameters
+        ----------
+        surv_df : pd.DataFrame
+            Survival table with ``OS``, ``OS.time``, and either ``_PATIENT``
+            or ``sample``.
+
+        Returns
+        -------
+        pd.DataFrame or None
+            ``OS`` and ``OS.time`` indexed by standardized patient id, or
+            ``None`` when the OS columns are absent. Rows with ``OS`` outside
+            ``{0, 1}`` or ``OS.time <= 0`` are removed before deduplication.
+
+        Raises
+        ------
+        ValueError
+            If neither ``_PATIENT`` nor ``sample`` is present. Leaving a
+            default RangeIndex would standardize to integers and match no
+            omics patients.
+        """
+        if "_PATIENT" in surv_df.columns:
+            indexed = surv_df.set_index("_PATIENT")
+        elif "sample" in surv_df.columns:
+            indexed = surv_df.set_index("sample")
+        else:
+            raise ValueError(
+                "Survival file has no patient id column. Expected '_PATIENT' "
+                f"or 'sample', found columns: {list(surv_df.columns)}"
+            )
+
+        if not {"OS", "OS.time"}.issubset(indexed.columns):
+            return None
+
+        valid = indexed.loc[:, ["OS", "OS.time"]].copy()
+        valid["OS"] = pd.to_numeric(valid["OS"], errors="coerce")
+        valid["OS.time"] = pd.to_numeric(valid["OS.time"], errors="coerce")
+        valid = valid.dropna(subset=["OS", "OS.time"])
+        valid = valid.loc[valid["OS"].isin([0, 1]) & (valid["OS.time"] > 0)]
+        valid.index = [self._standardize_patient_id(pid) for pid in valid.index]
+        valid = valid[~valid.index.duplicated(keep="first")]
+        return valid
     
     def _load_gene_id_symbol_mapping(self):
         """只保留符号相关映射，后续所有用到gene_id的地方都只用符号"""
@@ -621,26 +690,15 @@ class DataPreparation:
                 if surv_path.exists():
                     logger.info(f"加载独立生存数据文件: {surv_path}")
                     surv_df = pd.read_csv(surv_path, sep="\t")
-                    if "_PATIENT" in surv_df.columns:
-                        surv_df = surv_df.set_index("_PATIENT")
-                    elif "sample" in surv_df.columns:
-                        surv_df = surv_df.set_index("sample")
-                    surv_df.index = [self._standardize_patient_id(pid) for pid in surv_df.index]
-                    surv_df = surv_df[~surv_df.index.duplicated(keep="first")]
-                    if {"OS", "OS.time"}.issubset(surv_df.columns):
-                        valid = surv_df[["OS", "OS.time"]].copy()
-                        valid["OS"] = pd.to_numeric(valid["OS"], errors="coerce")
-                        valid["OS.time"] = pd.to_numeric(valid["OS.time"], errors="coerce")
-                        valid = valid.dropna(subset=["OS", "OS.time"])
-                        valid = valid[valid["OS.time"] > 0]
-                        if len(valid) > 0:
-                            self.survival_data = valid
-                            logger.info(
-                                f"从 {survival_name} 加载 {len(valid)} 条生存记录 "
-                                f"(events={(valid['OS'] == 1).sum()}, censored={(valid['OS'] == 0).sum()})"
-                            )
-                    else:
+                    valid = self._parse_independent_survival(surv_df)
+                    if valid is None:
                         logger.warning(f"{survival_name} 缺少 OS / OS.time 列")
+                    elif len(valid) > 0:
+                        self.survival_data = valid
+                        logger.info(
+                            f"从 {survival_name} 加载 {len(valid)} 条生存记录 "
+                            f"(events={(valid['OS'] == 1).sum()}, censored={(valid['OS'] == 0).sum()})"
+                        )
                 else:
                     logger.warning(f"未找到配置的生存文件: {surv_path}")
 
@@ -685,8 +743,6 @@ class DataPreparation:
             # 不再使用简单的单列提取方法，因为TCGA数据需要根据vital_status来选择时间列
             if self.survival_data is not None and len(self.survival_data) > 0:
                 logger.info("已使用独立生存文件，跳过从临床矩阵提取生存数据")
-            elif False:  # 禁用简单方法
-                pass
             else:
                 # 尝试更灵活的生存数据处理
                 logger.info("尝试更灵活的生存数据处理...")
@@ -1184,6 +1240,23 @@ class DataPreparation:
         logger.info(f"处理后的临床特征形状: {self.processed_clinical_features.shape}")
         logger.info(f"临床特征列名: {list(self.processed_clinical_features.columns)}")
         logger.warning("请注意：临床特征的标准化和独热编码步骤已移除，需在模型训练时处理。")
+
+    def _save_clinical_feature_files(self, clinical_features: pd.DataFrame) -> None:
+        """Write raw and model-facing clinical tables as two regular files.
+
+        Parameters
+        ----------
+        clinical_features : pd.DataFrame
+            Filtered clinical features. The same table is stored under both
+            names so older readers of ``patient_clinical_features.csv`` still
+            see the raw columns. The model-facing path must be a real file:
+            ``build_hetero_graph`` replaces it with simplified columns, and a
+            symlink would make that write destroy the raw table.
+        """
+        raw_path = self.processed_data_dir / "patient_clinical_features_raw.csv"
+        features_path = self.processed_data_dir / "patient_clinical_features.csv"
+        _write_real_csv(raw_path, clinical_features)
+        _write_real_csv(features_path, clinical_features)
     
     def save_processed_data(self):
         """保存所有处理后的数据到CSV文件"""
@@ -1345,16 +1418,9 @@ class DataPreparation:
                 clinical_features_filtered = self.processed_clinical_features
                 logger.info(f"保存了所有 {len(clinical_features_filtered)} 个患者的临床特征到 {output_filename}")
             
-            # 保存临床特征
-            clinical_features_filtered.to_csv(self.processed_data_dir / output_filename)
-            # build_hetero_graph expects patient_clinical_features.csv
-            link_path = self.processed_data_dir / "patient_clinical_features.csv"
-            if link_path.exists() or link_path.is_symlink():
-                link_path.unlink()
-            try:
-                link_path.symlink_to(output_filename)
-            except OSError:
-                clinical_features_filtered.to_csv(link_path)
+            # 保存临床特征。两个路径都是普通文件，不能把
+            # patient_clinical_features.csv 链接到 raw，否则后续 to_csv 会覆盖 raw。
+            self._save_clinical_feature_files(clinical_features_filtered)
         else:
             logger.warning("没有临床特征数据可用，无法保存patient_clinical_features.csv")
         

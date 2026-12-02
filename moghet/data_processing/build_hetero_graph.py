@@ -32,6 +32,49 @@ import json
 import os.path as osp
 import shutil
 
+_ZONE_PLACEHOLDERS = {
+    "nan",
+    "none",
+    "null",
+    "<na>",
+    "[not available]",
+    "[unknown]",
+    "[not applicable]",
+    "[discrepancy]",
+}
+
+
+def _one_hot_zone_of_origin(zone: pd.Series) -> pd.DataFrame:
+    """Encode prostate zone labels as indicators.
+
+    ``pd.factorize`` assigned arbitrary row-order integers and treated the
+    string ``"nan"`` as a real zone. Missing values and placeholders stay
+    all-zero, so the column is not an ordinal code for ``StandardScaler``.
+
+    Parameters
+    ----------
+    zone : pd.Series
+        Raw ``zone_of_origin`` values.
+
+    Returns
+    -------
+    pd.DataFrame
+        One 0/1 column per observed zone label, aligned to ``zone.index``.
+    """
+    def clean(value):
+        if pd.isna(value):
+            return np.nan
+        text = str(value).strip()
+        if not text or text.lower() in _ZONE_PLACEHOLDERS:
+            return np.nan
+        return text
+
+    cleaned = zone.map(clean)
+    indicators = pd.get_dummies(cleaned, prefix="zone_of_origin", dtype=int)
+    indicators.columns = [column.replace(" ", "_") for column in indicators.columns]
+    return indicators.reindex(zone.index)
+
+
 class HierarchicalGraphBuilder:
     """
     层次化图数据构建器。
@@ -173,12 +216,14 @@ class HierarchicalGraphBuilder:
         self.patient_gene_mutation = load_wide_format_csv(osp.join(self.input_path, 'patient_gene_mutation.csv'), "基因突变")
         self.patient_gene_cnv = load_wide_format_csv(osp.join(self.input_path, 'patient_gene_cnv.csv'), "CNV")
         
-        # 加载患者临床特征
-        patient_file = os.path.join(self.input_path, 'patient_clinical_features.csv')
-        if not os.path.exists(patient_file):
-            raw_clinical = os.path.join(self.input_path, 'patient_clinical_features_raw.csv')
-            if os.path.exists(raw_clinical):
-                patient_file = raw_clinical
+        # 加载患者临床特征。优先读 raw：patient_clinical_features.csv 会被
+        # 本模块写成简化列，旧目录里它还可能是指向 raw 的符号链接。
+        raw_clinical = os.path.join(self.input_path, 'patient_clinical_features_raw.csv')
+        simplified_clinical = os.path.join(self.input_path, 'patient_clinical_features.csv')
+        if os.path.exists(raw_clinical):
+            patient_file = raw_clinical
+        else:
+            patient_file = simplified_clinical
         if os.path.exists(patient_file):
             self.patient_features = pd.read_csv(patient_file, index_col=0)
             if self.patient_features.index.has_duplicates:
@@ -456,6 +501,9 @@ class HierarchicalGraphBuilder:
             if patient_ids_with_graphs:
                 aligned_clinical = simplified_clinical_df.reindex(patient_ids_with_graphs)
                 clinical_path = osp.join(self.output_path, 'patient_clinical_features.csv')
+                # to_csv follows a symlink and would overwrite the raw table.
+                if os.path.islink(clinical_path):
+                    os.unlink(clinical_path)
                 aligned_clinical.to_csv(clinical_path)
                 print(f"对齐后的【简化】临床特征已保存到: {clinical_path}")
             else:
@@ -1591,11 +1639,6 @@ class HierarchicalGraphBuilder:
         else:
             simplified_df["age_at_initial_pathologic_diagnosis"] = 0
 
-        if "gender" in df.columns:
-            simplified_df["is_female"] = (df["gender"] == "FEMALE").astype(int)
-        else:
-            simplified_df["is_female"] = 0
-
         t_map = {f"T{i}": i for i in range(1, 5)}
         t_map.update({f"T{i}a": i for i in range(1, 5)})
         t_map.update({f"T{i}b": i for i in range(1, 5)})
@@ -1638,9 +1681,8 @@ class HierarchicalGraphBuilder:
             simplified_df["residual_tumor"] = 0
 
         if "zone_of_origin" in df.columns:
-            simplified_df["zone_of_origin"] = pd.factorize(df["zone_of_origin"].astype(str))[0]
-        else:
-            simplified_df["zone_of_origin"] = 0
+            zone_indicators = _one_hot_zone_of_origin(df["zone_of_origin"])
+            simplified_df = pd.concat([simplified_df, zone_indicators], axis=1)
 
         return simplified_df.fillna(0)
 
