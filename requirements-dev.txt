@@ -1,0 +1,2 @@
+# Dev / CI extras (install after requirements.txt)
+pytest>=7.4.0

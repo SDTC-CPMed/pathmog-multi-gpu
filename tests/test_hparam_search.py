@@ -6,6 +6,7 @@ skips when Optuna is not installed.
 
 from __future__ import annotations
 
+import json
 import sys
 from pathlib import Path
 
@@ -28,6 +29,7 @@ from training.hparam_search import (  # noqa: E402
     make_patient_grouped_holdout,
     parse_args,
     resolve_artifact_paths,
+    resolve_holdout_split,
     resolve_pos_weight,
     suggest_trial_params,
 )
@@ -83,6 +85,11 @@ def test_search_space_freezes_gnn_widths_and_targets_auroc():
 
     trial = _RecordingTrial("scaled")
     params = suggest_trial_params(trial, max_batch_size=16)
+    off_trial = _RecordingTrial("off")
+    off_params = suggest_trial_params(off_trial, max_batch_size=16)
+    assert "pos_weight_scale" not in off_trial.names
+    assert off_params["pos_weight_scale"] == 1.0
+    assert off_params["pos_weight_mode"] == "off"
     assert set(params) == {
         "lr",
         "weight_decay",
@@ -142,9 +149,13 @@ def test_holdout_and_artifact_paths_come_from_arguments(tmp_path):
         donor = f"TCGA-B2-{index:04d}"
         sample_ids.extend([f"{donor}-01", f"{donor}-11"])
         patient_ids.extend([donor, donor])
+    labels = [1.0 if sample_id.endswith("-01") else 0.0 for sample_id in sample_ids]
     train_ids, val_ids = make_patient_grouped_holdout(
-        sample_ids, patient_ids, val_size=0.25, seed=1
+        sample_ids, patient_ids, labels, val_size=0.25, seed=1
     )
+    label_of = dict(zip(sample_ids, labels))
+    assert {int(label_of[str(sample_id)]) for sample_id in train_ids} == {0, 1}
+    assert {int(label_of[str(sample_id)]) for sample_id in val_ids} == {0, 1}
     donor_of = dict(zip(sample_ids, patient_ids))
     train_donors = {donor_of[str(sample_id)] for sample_id in train_ids}
     val_donors = {donor_of[str(sample_id)] for sample_id in val_ids}
@@ -203,3 +214,64 @@ def test_create_study_uses_tpe_and_median_pruner(tmp_path):
     assert study.best_value == max(trial.value for trial in study.trials)
     assert (tmp_path / "study.db").is_file()
     assert optuna is not None
+
+
+def test_resume_reuses_holdout_and_rejects_a_different_grid(tmp_path):
+    saved = {
+        "train_sample_ids": ["TCGA-AA-0001-01", "TCGA-AA-0001-11"],
+        "val_sample_ids": ["TCGA-AA-0002-01", "TCGA-AA-0002-11"],
+        "test_sample_ids": ["TCGA-AA-0003-01", "TCGA-AA-0003-11"],
+        "seed": 3,
+        "val_size": 0.2,
+        "max_batch_size": 8,
+    }
+    (tmp_path / "holdout_split.json").write_text(json.dumps(saved))
+    (tmp_path / "study.db").write_bytes(b"existing-study")
+
+    def _unexpected():
+        raise AssertionError("resuming a matching study must reuse the saved split")
+
+    loaded = resolve_holdout_split(
+        tmp_path,
+        tmp_path / "study.db",
+        seed=3,
+        val_size=0.2,
+        max_batch_size=8,
+        build_split=_unexpected,
+    )
+    assert loaded["test_sample_ids"] == saved["test_sample_ids"]
+    with pytest.raises(ValueError, match="seed"):
+        resolve_holdout_split(
+            tmp_path,
+            tmp_path / "study.db",
+            seed=4,
+            val_size=0.2,
+            max_batch_size=8,
+            build_split=_unexpected,
+        )
+    with pytest.raises(ValueError, match="max_batch_size"):
+        resolve_holdout_split(
+            tmp_path,
+            tmp_path / "study.db",
+            seed=3,
+            val_size=0.2,
+            max_batch_size=16,
+            build_split=_unexpected,
+        )
+
+    fresh = tmp_path / "fresh"
+    written = resolve_holdout_split(
+        fresh,
+        fresh / "study.db",
+        seed=1,
+        val_size=0.25,
+        max_batch_size=4,
+        build_split=lambda: {
+            "train_sample_ids": ["a-01"],
+            "val_sample_ids": ["b-11"],
+            "test_sample_ids": ["c-01"],
+        },
+    )
+    assert written["seed"] == 1
+    assert written["max_batch_size"] == 4
+    assert (fresh / "holdout_split.json").is_file()

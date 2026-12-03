@@ -27,6 +27,8 @@ Examples
   python -m training.train_multi_gpu --dataset BRCA --num-gpus 4
   python -m training.train_multi_gpu --dataset BRCA --num-gpus 2 --batch-size 6 \\
       --verbosity quiet --resume --patience 10
+  python -m training.train_multi_gpu --dataset BRCA --num-gpus 4 --amp bf16 \\
+      --accumulation-steps 4 --batch-size 48
 """
 
 from __future__ import annotations
@@ -229,12 +231,14 @@ def parse_args() -> argparse.Namespace:
         "--accumulation-steps",
         type=int,
         default=4,
-        help="Gradient accumulation steps (default 4)",
+        help="Gradient accumulation steps (default 4; effective batch ≈ batch-size × this)",
     )
     parser.add_argument(
         "--amp",
-        action="store_true",
-        help="Enable CUDA automatic mixed precision",
+        type=str,
+        default="off",
+        choices=["off", "bf16", "fp16"],
+        help="Mixed precision: off (default), bf16 (recommended on GH200), or fp16",
     )
     parser.add_argument(
         "--num-gpus",
@@ -289,6 +293,13 @@ def main() -> None:
     log(verbosity, f"Visible CUDA devices: {_available_cuda_count()}", min_level=0)
     log(verbosity, f"Verbosity: {args.verbosity} ({verbosity})", min_level=0)
     log(verbosity, f"Resume: {args.resume}", min_level=0)
+    log(verbosity, f"AMP: {args.amp}", min_level=0)
+    log(
+        verbosity,
+        f"Accumulation steps: {args.accumulation_steps} "
+        f"(effective batch ≈ {args.batch_size * args.accumulation_steps})",
+        min_level=0,
+    )
     if args.smoke_test:
         log(verbosity, "Smoke-test mode: ON", min_level=0)
     log(verbosity, "=" * 70, min_level=0)
@@ -306,7 +317,7 @@ def main() -> None:
         output_suffix=args.output_suffix,
         task=args.task,
         accumulation_steps=args.accumulation_steps,
-        use_amp=args.amp,
+        amp=args.amp,
         pos_weight=args.pos_weight,
     )
     os.makedirs(config["output_dir"], exist_ok=True)
@@ -342,6 +353,7 @@ def main() -> None:
             _, fold_splits = prepare_grouped_cv_splits(
                 labels_df["sample_id"].tolist(),
                 labels_df["patient_id"].tolist(),
+                labels_df["label"].tolist(),
                 n_splits=config["n_splits"],
                 test_size=config["test_size"],
                 random_state=config["random_state"],

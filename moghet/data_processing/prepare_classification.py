@@ -21,15 +21,18 @@ Survival preparation still collapses barcodes to ``TCGA-XX-XXXX`` in
 Gene channels on each pathway graph match the survival builder:
 expression, CNV, mutation. ``clinical_features`` is a ``[1, 1]`` tensor of
 zeros. Stage, Gleason, PSA, and similar fields are omitted because they
-exist mainly on tumors and would leak the label.
+exist mainly on tumors and would leak the label. CNV or mutation is zeroed
+for every sample when that file does not cover both classes, which is the
+usual Xena GISTIC2 and MC3 layout (tumor rows only).
 
 Output layout under ``<project>/moghet/data/processed/<DATASET>_cls``:
 
 - ``sample_labels.csv`` with columns ``sample_id``, ``patient_id``, ``label``,
   ``sample_type``
+- ``id_mappings.json`` and ``pathway_structures.json``
 - ``sample_gene_expression.csv``, ``sample_gene_mutation.csv``,
   ``sample_gene_cnv.csv`` aligned to those samples (index ``sample_id``).
-  Missing mutation or CNV samples are 0
+  Trainers read the ``.pt`` graphs, not these tables.
 - ``hierarchical_patient_data/<sample_id>.pt`` dict keys ``patient_id``
   (the sample id), ``donor_id`` (``TCGA-XX-XXXX``), ``intra_pathway_graphs``,
   ``clinical_features``
@@ -39,6 +42,7 @@ from __future__ import annotations
 
 import argparse
 import gzip
+import json
 import logging
 import re
 import shutil
@@ -149,7 +153,8 @@ def patient_id_from_sample(sample_id: object) -> str:
     """Return the donor id ``TCGA-XX-XXXX`` (first three barcode tokens).
 
     The same donor is shared by that donor's primary tumor and adjacent
-    normal. Callers use it only to group splits.
+    normal. Callers use it only to group splits. Missing values and the
+    ``TCGA_`` prefix follow :func:`standardize_sample_id`.
 
     Parameters
     ----------
@@ -159,11 +164,12 @@ def patient_id_from_sample(sample_id: object) -> str:
     Returns
     -------
     str
-        Twelve-character patient id for a standard TCGA barcode.
+        Twelve-character patient id for a standard TCGA barcode, or ``""``
+        when ``sample_id`` is missing.
     """
-    text = str(sample_id).strip() if sample_id is not None else ""
-    if "." in text:
-        text = text.split(".", 1)[0]
+    text = standardize_sample_id(sample_id)
+    if not text:
+        return ""
     parts = text.split("-")
     if len(parts) >= 3 and parts[0] == "TCGA":
         return "-".join(parts[:3])
@@ -627,6 +633,58 @@ def precompute_pathway_structures(output_dir: Path, dataset: str, parser, genes:
     return builder
 
 
+def modality_covers_both_classes(frame: pd.DataFrame, labels: pd.DataFrame) -> bool:
+    """True when both classes have at least one finite measurement.
+
+    A reindexed row of all NaN is a sample that was absent from the source
+    file. Standard TCGA GISTIC2 and MC3 matrices have no Solid Tissue Normal
+    rows, so the normal class has no coverage.
+    """
+    if frame is None or frame.empty:
+        return False
+    covered = frame.notna().any(axis=1)
+    label_by_sample = {
+        str(sample_id): int(label)
+        for sample_id, label in zip(labels["sample_id"], labels["label"])
+    }
+    present = set()
+    for sample_id, is_covered in covered.items():
+        if not bool(is_covered):
+            continue
+        label = label_by_sample.get(str(sample_id))
+        if label in (0, 1):
+            present.add(label)
+    return present == {0, 1}
+
+
+def zero_modalities_without_both_classes(
+    labels: pd.DataFrame,
+    cnv: pd.DataFrame,
+    mutation: pd.DataFrame,
+) -> Tuple[pd.DataFrame, pd.DataFrame]:
+    """Zero a channel on every sample when one class has no real values.
+
+    Filling only the missing normals with zero, while tumors keep non-zero
+    CNV or mutation calls, lets a classifier read assay presence as the
+    label. A modality that does not cover both classes is set to 0 for
+    tumors and normals, leaving expression as the only informative channel.
+    """
+    adjusted = {}
+    for name, frame in (("cnv", cnv), ("mutation", mutation)):
+        if modality_covers_both_classes(frame, labels):
+            adjusted[name] = frame
+            continue
+        logger.warning(
+            "%s does not cover both primary tumor and adjacent normal; "
+            "zeroing that channel for every sample.",
+            name,
+        )
+        zeros = frame.copy()
+        zeros.loc[:, :] = 0.0
+        adjusted[name] = zeros
+    return adjusted["cnv"], adjusted["mutation"]
+
+
 def _align_matrix(
     frame: Optional[pd.DataFrame],
     sample_ids: Sequence[str],
@@ -727,6 +785,38 @@ def _write_table(frame: pd.DataFrame, path: Path) -> None:
     table.to_csv(path)
 
 
+def write_id_mappings(output_dir: Path, labels: pd.DataFrame, builder) -> None:
+    """Write ``id_mappings.json`` and ``pathway_structures.json``.
+
+    ``pathway_id_to_idx`` is the builder map training uses for
+    ``num_pathways``. ``sample_id_to_idx`` lists the samples that received a
+    graph. ``patient_id_to_idx`` lists their donors.
+    """
+    sample_ids = [str(sample_id) for sample_id in labels["sample_id"].tolist()]
+    patient_ids = sorted({str(patient_id) for patient_id in labels["patient_id"].tolist()})
+    id_mappings = {
+        "sample_id_to_idx": {sample_id: index for index, sample_id in enumerate(sample_ids)},
+        "patient_id_to_idx": {patient_id: index for index, patient_id in enumerate(patient_ids)},
+        "gene_id_to_idx": {str(gene): int(index) for gene, index in builder.gene_id_to_idx.items()},
+        "pathway_id_to_idx": {
+            str(pathway_id): int(index)
+            for pathway_id, index in builder.pathway_id_to_idx.items()
+        },
+    }
+    pathway_structures = {
+        str(pathway_id): {
+            "genes": [str(gene) for gene in structure["genes"]],
+            "num_genes": int(structure["num_genes"]),
+        }
+        for pathway_id, structure in builder.pathway_structures.items()
+    }
+    mappings_path = output_dir / "id_mappings.json"
+    structures_path = output_dir / "pathway_structures.json"
+    mappings_path.write_text(json.dumps(id_mappings, indent=2) + "\n")
+    structures_path.write_text(json.dumps(pathway_structures, indent=2) + "\n")
+    logger.info("Wrote %s and %s", mappings_path, structures_path)
+
+
 def write_outputs(
     output_dir: Path,
     labels: pd.DataFrame,
@@ -805,6 +895,9 @@ def prepare_classification(
     expression = _align_matrix(expression, sample_ids, genes)
     mutation_aligned = _align_matrix(mutation, sample_ids, genes)
     cnv_aligned = _align_matrix(cnv, sample_ids, genes)
+    cnv_aligned, mutation_aligned = zero_modalities_without_both_classes(
+        labels, cnv_aligned, mutation_aligned
+    )
 
     builder = precompute_pathway_structures(
         destination, dataset, kegg, genes, gene_pathway, gene_gene
@@ -819,6 +912,7 @@ def prepare_classification(
     mutation_aligned = mutation_aligned.loc[keep_index]
     cnv_aligned = cnv_aligned.loc[keep_index]
     write_outputs(destination, labels, expression, cnv_aligned, mutation_aligned)
+    write_id_mappings(destination, labels, builder)
 
     n_tumor = int((labels["label"] == 1).sum())
     n_normal = int((labels["label"] == 0).sum())

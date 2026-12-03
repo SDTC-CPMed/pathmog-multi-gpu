@@ -112,7 +112,11 @@ def _label_tensor(value):
 
 def _collate_classification_batch(data_packages):
     """Batch classification packages. Carries ``label`` instead of time/event."""
-    valid = [pkg for pkg in data_packages if pkg.get("intra_pathway_graphs")]
+    valid = [
+        pkg
+        for pkg in data_packages
+        if isinstance(pkg, dict) and pkg.get("intra_pathway_graphs")
+    ]
     if not valid:
         return None
 

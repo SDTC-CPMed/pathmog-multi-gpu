@@ -113,7 +113,14 @@ DATASET_CONFIGS = {
         "mutation_file": "LGG_mc3_gene_level.txt",
         "cnv_file": "Gistic2_CopyNumber_Gistic2_all_thresholded.by_genes",
         "clinical_file": "TCGA.LGG.sampleMap_LGG_clinicalMatrix"
-    }
+    },
+    "PRAD": {  # Prostate Adenocarcinoma (UCSC Xena filenames)
+        "expression_file": "TCGA.PRAD.HiSeqV2",
+        "mutation_file": "PRAD_mc3_gene_level.txt",
+        "cnv_file": "TCGA.PRAD.Gistic2_thresholded",
+        "clinical_file": "TCGA.PRAD.clinicalMatrix",
+        "survival_file": "PRAD_survival.txt",
+    },
 }
 
 # 配置日志
@@ -122,6 +129,26 @@ logging.basicConfig(
     format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
 )
 logger = logging.getLogger(__name__)
+
+
+def _write_real_csv(path: Path, frame: pd.DataFrame) -> None:
+    """Write ``frame`` to ``path`` as a regular file.
+
+    ``DataFrame.to_csv`` follows symlinks. Removing a link first keeps a
+    raw clinical table from being overwritten when the model-facing CSV
+    is updated later.
+
+    Parameters
+    ----------
+    path : Path
+        Destination CSV path.
+    frame : pd.DataFrame
+        Table to write.
+    """
+    if path.is_symlink():
+        path.unlink()
+    frame.to_csv(path)
+
 
 class DataPreparation:
     """数据准备类，用于处理和生成异构图所需的所有表格数据"""
@@ -437,6 +464,60 @@ class DataPreparation:
                 return '-'.join(parts[:3])
         
         return patient_id
+
+    def _parse_independent_survival(self, surv_df: pd.DataFrame):
+        """Filter invalid OS rows, then keep the first row per patient.
+
+        Xena survival tables have one row per sample. Deduplicating on the
+        patient id before dropping missing or non-positive follow-up keeps
+        a bad first sample and throws away a later valid one.
+
+        Parameters
+        ----------
+        surv_df : pd.DataFrame
+            Survival table with ``OS``, ``OS.time``, and either ``_PATIENT``
+            or ``sample``.
+
+        Returns
+        -------
+        pd.DataFrame or None
+            ``OS`` and ``OS.time`` indexed by standardized patient id, or
+            ``None`` when the OS columns are absent. Rows with a missing
+            patient id, ``OS`` outside ``{0, 1}``, or ``OS.time <= 0`` are
+            removed before deduplication. ``OS`` is an integer so a NaN
+            earlier in the column does not leave ``0.0`` / ``1.0``.
+
+        Raises
+        ------
+        ValueError
+            If neither ``_PATIENT`` nor ``sample`` is present. Leaving a
+            default RangeIndex would standardize to integers and match no
+            omics patients.
+        """
+        if "_PATIENT" in surv_df.columns:
+            indexed = surv_df.set_index("_PATIENT")
+        elif "sample" in surv_df.columns:
+            indexed = surv_df.set_index("sample")
+        else:
+            raise ValueError(
+                "Survival file has no patient id column. Expected '_PATIENT' "
+                f"or 'sample', found columns: {list(surv_df.columns)}"
+            )
+
+        indexed = indexed[indexed.index.notna()]
+
+        if not {"OS", "OS.time"}.issubset(indexed.columns):
+            return None
+
+        valid = indexed.loc[:, ["OS", "OS.time"]].copy()
+        valid["OS"] = pd.to_numeric(valid["OS"], errors="coerce")
+        valid["OS.time"] = pd.to_numeric(valid["OS.time"], errors="coerce")
+        valid = valid.dropna(subset=["OS", "OS.time"])
+        valid = valid.loc[valid["OS"].isin([0, 1]) & (valid["OS.time"] > 0)]
+        valid["OS"] = valid["OS"].astype(int)
+        valid.index = [self._standardize_patient_id(pid) for pid in valid.index]
+        valid = valid[~valid.index.duplicated(keep="first")]
+        return valid
     
     def _load_gene_id_symbol_mapping(self):
         """只保留符号相关映射，后续所有用到gene_id的地方都只用符号"""
@@ -606,6 +687,26 @@ class DataPreparation:
             # 不再过滤患者，保留所有临床数据中的患者
             logger.info(f"临床数据中有 {len(self.clinical_data)} 个患者")
 
+            # Prefer curated Xena survival file when configured (e.g. PRAD_survival.txt)
+            self.survival_data = None
+            survival_name = self.config.get("survival_file")
+            if survival_name:
+                surv_path = self.raw_data_dir / survival_name
+                if surv_path.exists():
+                    logger.info(f"加载独立生存数据文件: {surv_path}")
+                    surv_df = pd.read_csv(surv_path, sep="\t")
+                    valid = self._parse_independent_survival(surv_df)
+                    if valid is None:
+                        logger.warning(f"{survival_name} 缺少 OS / OS.time 列")
+                    elif len(valid) > 0:
+                        self.survival_data = valid
+                        logger.info(
+                            f"从 {survival_name} 加载 {len(valid)} 条生存记录 "
+                            f"(events={(valid['OS'] == 1).sum()}, censored={(valid['OS'] == 0).sum()})"
+                        )
+                else:
+                    logger.warning(f"未找到配置的生存文件: {surv_path}")
+
             # 数据集特定的生存数据列名映射
             survival_column_mapping = {
                 "BRCA": {
@@ -645,8 +746,8 @@ class DataPreparation:
             
             # 对于所有数据集都使用通用的生存数据处理逻辑
             # 不再使用简单的单列提取方法，因为TCGA数据需要根据vital_status来选择时间列
-            if False:  # 禁用简单方法
-                pass
+            if self.survival_data is not None and len(self.survival_data) > 0:
+                logger.info("已使用独立生存文件，跳过从临床矩阵提取生存数据")
             else:
                 # 尝试更灵活的生存数据处理
                 logger.info("尝试更灵活的生存数据处理...")
@@ -1060,6 +1161,18 @@ class DataPreparation:
                 'motor_movement_changes',  # 运动功能变化
                 'karnofsky_performance_score'  # 卡氏评分
             ]
+        elif self.dataset_name == "PRAD":
+            # Prostate adenocarcinoma — no survival/outcome columns (leakage)
+            selected_features = [
+                'age_at_initial_pathologic_diagnosis',
+                'gender',
+                'pathologic_T',
+                'pathologic_N',
+                'gleason_score',
+                'psa_value',
+                'residual_tumor',
+                'zone_of_origin',
+            ]
         else:
             # 默认特征选择（通用）
             selected_features = [
@@ -1132,6 +1245,23 @@ class DataPreparation:
         logger.info(f"处理后的临床特征形状: {self.processed_clinical_features.shape}")
         logger.info(f"临床特征列名: {list(self.processed_clinical_features.columns)}")
         logger.warning("请注意：临床特征的标准化和独热编码步骤已移除，需在模型训练时处理。")
+
+    def _save_clinical_feature_files(self, clinical_features: pd.DataFrame) -> None:
+        """Write raw and model-facing clinical tables as two regular files.
+
+        Parameters
+        ----------
+        clinical_features : pd.DataFrame
+            Filtered clinical features. The same table is stored under both
+            names so older readers of ``patient_clinical_features.csv`` still
+            see the raw columns. The model-facing path must be a real file:
+            ``build_hetero_graph`` replaces it with simplified columns, and a
+            symlink would make that write destroy the raw table.
+        """
+        raw_path = self.processed_data_dir / "patient_clinical_features_raw.csv"
+        features_path = self.processed_data_dir / "patient_clinical_features.csv"
+        _write_real_csv(raw_path, clinical_features)
+        _write_real_csv(features_path, clinical_features)
     
     def save_processed_data(self):
         """保存所有处理后的数据到CSV文件"""
@@ -1293,8 +1423,9 @@ class DataPreparation:
                 clinical_features_filtered = self.processed_clinical_features
                 logger.info(f"保存了所有 {len(clinical_features_filtered)} 个患者的临床特征到 {output_filename}")
             
-            # 保存临床特征
-            clinical_features_filtered.to_csv(self.processed_data_dir / output_filename)
+            # 保存临床特征。两个路径都是普通文件，不能把
+            # patient_clinical_features.csv 链接到 raw，否则后续 to_csv 会覆盖 raw。
+            self._save_clinical_feature_files(clinical_features_filtered)
         else:
             logger.warning("没有临床特征数据可用，无法保存patient_clinical_features.csv")
         

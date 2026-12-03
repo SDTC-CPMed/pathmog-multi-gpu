@@ -5,7 +5,7 @@ from torch_geometric.nn import HGTConv, global_mean_pool # 修改: 导入 HGTCon
 from torch_geometric.utils import to_dense_batch
 
 # (新增) 导入HOM模块
-from models.hom_module import HierarchicalOmicsModulation
+from models.hom_module import HierarchicalOmicsModulation, safe_eps, safe_nan_to_num
 
 class AttentionPooling(nn.Module):
     """
@@ -32,7 +32,7 @@ class AttentionPooling(nn.Module):
         # === Input Numerical Stability Check ===
         if torch.isnan(x).any() or torch.isinf(x).any():
             print("Warning: AttentionPooling input x contains NaN or infinite values")
-            x = torch.nan_to_num(x, nan=0.0, posinf=1e6, neginf=-1e6)
+            x = safe_nan_to_num(x)
         
         # Convert batched, variable-length pathway vector list into a dense tensor for easier patient-wise operations.
         # x_dense shape: [batch size, max pathways per patient, pathway vector dimension]
@@ -44,42 +44,45 @@ class AttentionPooling(nn.Module):
         attention_scores = self.attention_net(x_dense)
         
         # === Numerical Stability Handling ===
-        # Limit attention scores range to prevent numerical overflow
-        attention_scores = torch.clamp(attention_scores, min=-10.0, max=10.0)
-        
-        # Before calculating softmax, set attention scores for padding positions to a very small value to mask their impact
-        attention_scores[~mask] = -1e9
+        # Softmax in float32. -1e9 cannot be stored in float16 (max finite 65504)
+        # and would raise on the padding assignment under --amp fp16.
+        in_dtype = x.dtype
+        scores_f = torch.clamp(attention_scores.float(), min=-10.0, max=10.0)
+        scores_f = scores_f.masked_fill(~mask.unsqueeze(-1), -1e9)
         
         # Apply softmax across the pathway dimension for each patient to get normalized attention weights
         # Use more stable softmax implementation
-        attention_weights = F.softmax(attention_scores, dim=1)
+        attention_weights = F.softmax(scores_f, dim=1)
         
         # === Numerical Stability Check ===
         if torch.isnan(attention_weights).any() or torch.isinf(attention_weights).any():
             print("Warning: attention_weights in AttentionPooling contains NaN or infinite values, using uniform weights")
             # Use uniform weights as fallback
             attention_weights = torch.ones_like(attention_weights)
-            attention_weights[~mask] = 0.0
-            # Re-normalize
-            attention_weights = attention_weights / (attention_weights.sum(dim=1, keepdim=True) + 1e-8)
+            attention_weights = attention_weights.masked_fill(~mask.unsqueeze(-1), 0.0)
+            # Re-normalize. 1e-8 underflows to 0 in float16, so pick a dtype-safe epsilon.
+            attention_weights = attention_weights / (
+                attention_weights.sum(dim=1, keepdim=True) + safe_eps(attention_weights.dtype)
+            )
         
         # Use attention weights to compute weighted sum of pathway vectors, resulting in a comprehensive omics vector for each patient
         # (x_dense * attention_weights) -> Element-wise multiplication using broadcasting
         # .sum(dim=1) -> Sum over the patient's pathway dimension
         # Return shape: [batch size, pathway vector dimension]
-        patient_omics_vector = (x_dense * attention_weights).sum(dim=1)
+        patient_omics_vector = (x_dense.float() * attention_weights).sum(dim=1)
         
         # === Final Numerical Stability Check ===
         if torch.isnan(patient_omics_vector).any() or torch.isinf(patient_omics_vector).any():
             print("Warning: AttentionPooling output contains NaN or infinite values, using mean pooling")
             # Use mean pooling as fallback
-            patient_omics_vector = x_dense.sum(dim=1) / (mask.sum(dim=1, keepdim=True) + 1e-8)
+            denom = mask.sum(dim=1, keepdim=True).float() + safe_eps(patient_omics_vector.dtype)
+            patient_omics_vector = x_dense.float().sum(dim=1) / denom
             # Check again
             if torch.isnan(patient_omics_vector).any() or torch.isinf(patient_omics_vector).any():
                 print("Warning: Mean pooling also failed, using zero vectors")
                 patient_omics_vector = torch.zeros_like(patient_omics_vector)
         
-        return patient_omics_vector
+        return patient_omics_vector.to(dtype=in_dtype)
 
 class HierarchicalGNNModel(nn.Module):
     """
@@ -188,12 +191,12 @@ class HierarchicalGNNModel(nn.Module):
         # === Input Data Numerical Stability Check ===
         if torch.isnan(clinical_features).any() or torch.isinf(clinical_features).any():
             print("Warning: Model input clinical_features contains NaN or infinite values")
-            clinical_features = torch.nan_to_num(clinical_features, nan=0.0, posinf=1e6, neginf=-1e6)
+            clinical_features = safe_nan_to_num(clinical_features)
         
         for key, x in x_dict.items():
             if torch.isnan(x).any() or torch.isinf(x).any():
                 print(f"Warning: Model input x_dict[{key}] contains NaN or infinite values")
-                x_dict[key] = torch.nan_to_num(x, nan=0.0, posinf=1e6, neginf=-1e6)
+                x_dict[key] = safe_nan_to_num(x)
         
         # === Step 1: Generate and Distribute Various Contexts ===
         
@@ -203,7 +206,7 @@ class HierarchicalGNNModel(nn.Module):
         # Numerical stability check
         if torch.isnan(patient_clinical_vector).any() or torch.isinf(patient_clinical_vector).any():
             print("Warning: clinical_encoder output contains NaN or infinite values")
-            patient_clinical_vector = torch.nan_to_num(patient_clinical_vector, nan=0.0, posinf=1e6, neginf=-1e6)
+            patient_clinical_vector = safe_nan_to_num(patient_clinical_vector)
         
         clinical_context_per_pathway = patient_clinical_vector[data.pathway_to_patient_batch_map]
         clinical_context_per_gene = clinical_context_per_pathway[gene_batch_map]
@@ -217,7 +220,7 @@ class HierarchicalGNNModel(nn.Module):
         # Numerical stability check
         if torch.isnan(pathway_identity_vec).any() or torch.isinf(pathway_identity_vec).any():
             print("Warning: pathway_embedding output contains NaN or infinite values")
-            pathway_identity_vec = torch.nan_to_num(pathway_identity_vec, nan=0.0, posinf=1e6, neginf=-1e6)
+            pathway_identity_vec = safe_nan_to_num(pathway_identity_vec)
         
         #   ii. Extract pathway "status"
         modulator_features = x_dict['gene'][:, 1:3] # CNV, mutation
@@ -226,7 +229,7 @@ class HierarchicalGNNModel(nn.Module):
         # Numerical stability check
         if torch.isnan(pathway_state_vec).any() or torch.isinf(pathway_state_vec).any():
             print("Warning: pathway_state_vec contains NaN or infinite values")
-            pathway_state_vec = torch.nan_to_num(pathway_state_vec, nan=0.0, posinf=1e6, neginf=-1e6)
+            pathway_state_vec = safe_nan_to_num(pathway_state_vec)
         
         #   iii. Concatenate identity and status, then encode
         full_pathway_context = torch.cat([pathway_identity_vec, pathway_state_vec], dim=1)
@@ -235,7 +238,7 @@ class HierarchicalGNNModel(nn.Module):
         # Numerical stability check
         if torch.isnan(pathway_context_encoded).any() or torch.isinf(pathway_context_encoded).any():
             print("Warning: pathway_encoder output contains NaN or infinite values")
-            pathway_context_encoded = torch.nan_to_num(pathway_context_encoded, nan=0.0, posinf=1e6, neginf=-1e6)
+            pathway_context_encoded = safe_nan_to_num(pathway_context_encoded)
         
         pathway_context_per_gene = pathway_context_encoded[gene_batch_map]
 
@@ -260,7 +263,7 @@ class HierarchicalGNNModel(nn.Module):
         # Numerical stability check
         if torch.isnan(fused_features).any() or torch.isinf(fused_features).any():
             print("Warning: fused_features contains NaN or infinite values")
-            fused_features = torch.nan_to_num(fused_features, nan=0.0, posinf=1e6, neginf=-1e6)
+            fused_features = safe_nan_to_num(fused_features)
         
         # Replace original 'gene' features with high-dimensional fused features
         x_dict['gene'] = fused_features
@@ -272,7 +275,7 @@ class HierarchicalGNNModel(nn.Module):
         for key, x in x_dict.items():
             if torch.isnan(x).any() or torch.isinf(x).any():
                 print(f"Warning: intra_pathway_gnn1 output x_dict[{key}] contains NaN or infinite values")
-                x_dict[key] = torch.nan_to_num(x, nan=0.0, posinf=1e6, neginf=-1e6)
+                x_dict[key] = safe_nan_to_num(x)
         
         x_dict = {key: F.elu(x) for key, x in x_dict.items()}
         x_dict = self.intra_pathway_gnn2(x_dict, edge_index_dict)
@@ -281,7 +284,7 @@ class HierarchicalGNNModel(nn.Module):
         for key, x in x_dict.items():
             if torch.isnan(x).any() or torch.isinf(x).any():
                 print(f"Warning: intra_pathway_gnn2 output x_dict[{key}] contains NaN or infinite values")
-                x_dict[key] = torch.nan_to_num(x, nan=0.0, posinf=1e6, neginf=-1e6)
+                x_dict[key] = safe_nan_to_num(x)
         
         x = x_dict['gene']
 
@@ -291,7 +294,7 @@ class HierarchicalGNNModel(nn.Module):
         # Numerical stability check
         if torch.isnan(path_vectors).any() or torch.isinf(path_vectors).any():
             print("Warning: intra_pathway_pooling output contains NaN or infinite values")
-            path_vectors = torch.nan_to_num(path_vectors, nan=0.0, posinf=1e6, neginf=-1e6)
+            path_vectors = safe_nan_to_num(path_vectors)
 
         # === Step 6: Inter-Pathway Attention Pooling ===
         patient_omics_vector = self.inter_pathway_pooling(
@@ -302,7 +305,7 @@ class HierarchicalGNNModel(nn.Module):
         # Numerical stability check
         if torch.isnan(patient_omics_vector).any() or torch.isinf(patient_omics_vector).any():
             print("Warning: inter_pathway_pooling output contains NaN or infinite values")
-            patient_omics_vector = torch.nan_to_num(patient_omics_vector, nan=0.0, posinf=1e6, neginf=-1e6)
+            patient_omics_vector = safe_nan_to_num(patient_omics_vector)
         
         # === Step 7: Final Aggregation and Prediction ===
         final_vector = torch.cat([patient_omics_vector, patient_clinical_vector], dim=1)
@@ -310,7 +313,7 @@ class HierarchicalGNNModel(nn.Module):
         # Numerical stability check
         if torch.isnan(final_vector).any() or torch.isinf(final_vector).any():
             print("Warning: final_vector contains NaN or infinite values")
-            final_vector = torch.nan_to_num(final_vector, nan=0.0, posinf=1e6, neginf=-1e6)
+            final_vector = safe_nan_to_num(final_vector)
         
         if self.task == "classification":
             risk_score = self.classification_head(final_vector)

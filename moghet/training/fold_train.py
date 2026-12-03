@@ -59,6 +59,125 @@ def _to_jsonable(obj: Any) -> Any:
     return obj
 
 
+def _json_ready(value: Any) -> Any:
+    """Map non-finite floats to None so metric JSON stays standard."""
+    if isinstance(value, dict):
+        return {str(key): _json_ready(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_ready(item) for item in value]
+    if isinstance(value, (np.floating, float)):
+        value = float(value)
+        return value if np.isfinite(value) else None
+    if isinstance(value, (np.integer,)):
+        return int(value)
+    return value
+
+
+def _dump_json(path: str, payload: Any) -> None:
+    with open(path, "w") as handle:
+        json.dump(_json_ready(payload), handle, indent=2)
+
+
+def _auroc_improved(val_auroc: float, best_val_auroc: float, min_delta: float) -> bool:
+    """True for the first finite AUROC, then only for a later improvement."""
+    if not np.isfinite(val_auroc):
+        return False
+    if not np.isfinite(best_val_auroc):
+        return True
+    return val_auroc > best_val_auroc + min_delta
+
+
+def _cuda_grad_scaler(amp_mode: str, device: torch.device):
+    if (amp_mode or "off").lower() == "fp16" and device.type == "cuda":
+        return torch.amp.GradScaler("cuda")
+    return None
+
+
+def limit_smoke_classification_labels(
+    labels: pd.DataFrame,
+    max_samples: int = 50,
+) -> pd.DataFrame:
+    """Keep whole donors and both classes, capped near ``max_samples``.
+
+    The first rows of a sample-id sort are often tumor-only. Donors that
+    include an adjacent normal are taken before tumor-only donors so a short
+    smoke subset cannot collapse to one class.
+    """
+    if labels.empty:
+        raise ValueError("Cannot build a smoke subset from an empty label table")
+    classes = {int(value) for value in labels["label"].tolist()}
+    if classes != {0, 1}:
+        raise ValueError(
+            "Smoke-test classification needs both label 0 and label 1. "
+            f"Found {sorted(classes)}."
+        )
+
+    normal_donors = []
+    tumor_only = []
+    for donor, frame in labels.groupby("patient_id", sort=True):
+        frame = frame.sort_values("sample_id")
+        if (frame["label"].astype(float) < 0.5).any():
+            normal_donors.append((str(donor), frame))
+        else:
+            tumor_only.append((str(donor), frame))
+
+    selected = []
+    seen = set()
+    count = 0
+
+    def _take(pair) -> None:
+        nonlocal count
+        donor, frame = pair
+        if donor in seen:
+            return
+        selected.append(frame)
+        seen.add(donor)
+        count += int(len(frame))
+
+    _take(normal_donors[0])
+    has_tumor = any((frame["label"].astype(float) >= 0.5).any() for frame in selected)
+    if not has_tumor:
+        tumor_source = next(
+            pair
+            for pair in tumor_only + normal_donors
+            if (pair[1]["label"].astype(float) >= 0.5).any()
+        )
+        _take(tumor_source)
+
+    queues = (normal_donors, tumor_only if tumor_only else normal_donors)
+    cursors = [0, 0]
+    while count < max_samples:
+        progressed = False
+        for index, queue in enumerate(queues):
+            while cursors[index] < len(queue) and queue[cursors[index]][0] in seen:
+                cursors[index] += 1
+            if cursors[index] >= len(queue) or count >= max_samples:
+                continue
+            donor, frame = queue[cursors[index]]
+            cursors[index] += 1
+            if count + len(frame) > max_samples:
+                continue
+            selected.append(frame)
+            seen.add(donor)
+            count += int(len(frame))
+            progressed = True
+        if not progressed:
+            break
+
+    limited = (
+        pd.concat(selected, ignore_index=True)
+        .sort_values("sample_id")
+        .reset_index(drop=True)
+    )
+    limited_classes = {int(value) for value in limited["label"].tolist()}
+    if limited_classes != {0, 1}:
+        raise ValueError(
+            "Smoke-test subset lost a class. "
+            f"Found {sorted(limited_classes)}."
+        )
+    return limited
+
+
 _TASKS = ("survival", "classification")
 
 
@@ -77,7 +196,7 @@ def build_config(
     num_pathways: Optional[int] = None,
     task: str = "survival",
     accumulation_steps: int = 4,
-    use_amp: bool = False,
+    amp: str = "off",
     pos_weight: Optional[float] = None,
 ) -> Dict[str, Any]:
     """
@@ -92,8 +211,8 @@ def build_config(
         ``survival`` (Cox, default) or ``classification`` (BCE-with-logits).
     accumulation_steps : int
         Gradient accumulation steps. Default 4 matches the previous hardcoded value.
-    use_amp : bool
-        Enable CUDA automatic mixed precision when True.
+    amp : str
+        Mixed precision: 'off' (default), 'bf16', or 'fp16'.
     pos_weight : float, optional
         BCE positive-class weight. ``None`` computes ``n_neg / n_pos`` on each
         train fold.
@@ -102,6 +221,9 @@ def build_config(
         raise ValueError(
             f"Unknown task {task!r}. Expected one of: {', '.join(_TASKS)}."
         )
+    amp = (amp or "off").lower()
+    if amp not in {"off", "bf16", "fp16"}:
+        raise ValueError(f"amp must be off|bf16|fp16, got {amp!r}")
     if accumulation_steps < 1:
         raise ValueError(f"accumulation_steps must be >= 1, got {accumulation_steps}")
     if pos_weight is not None:
@@ -135,8 +257,8 @@ def build_config(
         "n_splits": 2 if smoke_test else n_folds,
         "test_size": 0.2,
         "random_state": seed,
-        "accumulation_steps": accumulation_steps,
-        "use_amp": bool(use_amp),
+        "accumulation_steps": int(accumulation_steps),
+        "amp": amp,
         "pos_weight": pos_weight,
         "weight_decay": 0.0,
         "smoke_test": smoke_test,
@@ -230,7 +352,7 @@ def load_classification_samples(config: Dict[str, Any]) -> pd.DataFrame:
     labels = labels[labels["sample_id"].isin(existing)]
     labels = labels.sort_values("sample_id").reset_index(drop=True)
     if config.get("smoke_test"):
-        labels = labels.iloc[: min(50, len(labels))].reset_index(drop=True)
+        labels = limit_smoke_classification_labels(labels, max_samples=50)
     if labels.empty:
         raise ValueError(f"No classification graphs found in {config['data_path']}")
     return labels
@@ -499,27 +621,35 @@ def train_one_fold(
 
     checkpoint_file = osp.join(fold_output_dir, "checkpoint.pt")
     best_model_file = osp.join(fold_output_dir, "best_model.pt")
-    use_amp = bool(config.get("use_amp", False))
-    scaler = torch.cuda.amp.GradScaler() if use_amp and device.type == "cuda" else None
+
+    amp_mode = (config.get("amp") or "off").lower()
+    scaler = _cuda_grad_scaler(amp_mode, device)
 
     if resume and osp.exists(checkpoint_file):
         checkpoint = torch.load(checkpoint_file, map_location=device, weights_only=False)
         model.load_state_dict(checkpoint["model_state_dict"])
         if checkpoint.get("optimizer_state_dict") is not None:
             optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
+        scaler_state = checkpoint.get("scaler_state_dict")
+        if scaler is not None and scaler_state:
+            scaler.load_state_dict(scaler_state)
         start_epoch = int(checkpoint["epoch"])
         best_val_c_index = float(checkpoint["best_val_c_index"])
         best_val_auc = float(checkpoint["best_val_auc"])
         best_epoch = int(checkpoint["best_epoch"])
         early_stopping_counter = int(checkpoint["early_stopping_counter"])
-        if scaler is not None and checkpoint.get("scaler_state_dict") is not None:
-            scaler.load_state_dict(checkpoint["scaler_state_dict"])
         log(
             verbosity,
             f"[Fold {fold}] Resumed from epoch {start_epoch} "
             f"(best val C-index={best_val_c_index:.4f} @ epoch {best_epoch})",
             min_level=0,
         )
+
+    log(
+        verbosity,
+        f"[Fold {fold}] amp={amp_mode} accumulation_steps={config['accumulation_steps']}",
+        min_level=0,
+    )
 
     for epoch in range(start_epoch, config["epochs"]):
         train_loss = train_one_epoch(
@@ -529,10 +659,12 @@ def train_one_fold(
             device,
             config["accumulation_steps"],
             verbosity=verbosity,
-            use_amp=use_amp,
+            amp=amp_mode,
             scaler=scaler,
         )
-        val_results = evaluate(model, val_loader, device, verbosity=verbosity)
+        val_results = evaluate(
+            model, val_loader, device, verbosity=verbosity, amp=amp_mode
+        )
         val_c_index = val_results["c_index"]
         val_auc = val_results["auc"]
 
@@ -566,19 +698,19 @@ def train_one_fold(
                 break
 
         # Persist after every epoch so a killed session can resume.
-        # Keys stay the same when AMP is off. The scaler is stored only for --amp.
-        checkpoint_payload = {
-            "epoch": epoch + 1,
-            "model_state_dict": model.state_dict(),
-            "optimizer_state_dict": optimizer.state_dict(),
-            "best_val_c_index": best_val_c_index,
-            "best_val_auc": best_val_auc,
-            "best_epoch": best_epoch,
-            "early_stopping_counter": early_stopping_counter,
-        }
-        if scaler is not None:
-            checkpoint_payload["scaler_state_dict"] = scaler.state_dict()
-        torch.save(checkpoint_payload, checkpoint_file)
+        torch.save(
+            {
+                "epoch": epoch + 1,
+                "model_state_dict": model.state_dict(),
+                "optimizer_state_dict": optimizer.state_dict(),
+                "best_val_c_index": best_val_c_index,
+                "best_val_auc": best_val_auc,
+                "best_epoch": best_epoch,
+                "early_stopping_counter": early_stopping_counter,
+                "scaler_state_dict": None if scaler is None else scaler.state_dict(),
+            },
+            checkpoint_file,
+        )
 
     if not osp.exists(best_model_file):
         # Never improved: fall back to last checkpoint weights
@@ -591,7 +723,12 @@ def train_one_fold(
 
     model.load_state_dict(torch.load(best_model_file, map_location=device, weights_only=False))
     test_results = evaluate(
-        model, test_loader, device, return_predictions=True, verbosity=verbosity
+        model,
+        test_loader,
+        device,
+        return_predictions=True,
+        verbosity=verbosity,
+        amp=amp_mode,
     )
     test_c_index = test_results["c_index"]
     test_auc = test_results["auc"]
@@ -616,8 +753,7 @@ def train_one_fold(
         "test_auc": float(test_auc),
         "best_epoch": int(best_epoch),
     }
-    with open(osp.join(fold_output_dir, "fold_result.json"), "w") as f:
-        json.dump(result, f, indent=2)
+    _dump_json(osp.join(fold_output_dir, "fold_result.json"), result)
 
     log(
         verbosity,
@@ -682,7 +818,7 @@ def _train_classification_fold(
         pos_weight_source = "train_fold_counts"
     n_pos = int(np.sum(train_labels >= 0.5))
     n_neg = int(train_labels.shape[0] - n_pos)
-    use_amp = bool(config.get("use_amp", False))
+    amp_mode = (config.get("amp") or "off").lower()
 
     log(
         verbosity,
@@ -690,7 +826,7 @@ def _train_classification_fold(
         f"train={len(train_ids)} (pos={n_pos}, neg={n_neg}) "
         f"val={len(val_ids)} test={len(test_ids)} | "
         f"pos_weight={pos_weight:.4f} ({pos_weight_source}) | "
-        f"amp={use_amp} accumulation_steps={config['accumulation_steps']}",
+        f"amp={amp_mode} accumulation_steps={config['accumulation_steps']}",
         min_level=0,
     )
 
@@ -776,14 +912,14 @@ def _train_classification_fold(
     )
 
     start_epoch = 0
-    best_val_auroc = 0.0
+    best_val_auroc = float("nan")
     best_val_auprc = float("nan")
     best_val_balanced_accuracy = float("nan")
     best_epoch = -1
     early_stopping_counter = 0
     checkpoint_file = osp.join(fold_output_dir, "checkpoint.pt")
     best_model_file = osp.join(fold_output_dir, "best_model.pt")
-    scaler = torch.cuda.amp.GradScaler() if use_amp and device.type == "cuda" else None
+    scaler = _cuda_grad_scaler(amp_mode, device)
 
     if resume and osp.exists(checkpoint_file):
         checkpoint = torch.load(checkpoint_file, map_location=device, weights_only=False)
@@ -815,11 +951,16 @@ def _train_classification_fold(
             verbosity=verbosity,
             task="classification",
             pos_weight=pos_weight,
-            use_amp=use_amp,
+            amp=amp_mode,
             scaler=scaler,
         )
         val_results = evaluate(
-            model, val_loader, device, verbosity=verbosity, task="classification"
+            model,
+            val_loader,
+            device,
+            verbosity=verbosity,
+            amp=amp_mode,
+            task="classification",
         )
         val_auroc = float(val_results["auroc"])
         val_auprc = float(val_results["auprc"])
@@ -833,7 +974,7 @@ def _train_classification_fold(
         )
 
         min_delta = config["early_stopping"]["min_delta"]
-        if np.isfinite(val_auroc) and val_auroc > best_val_auroc + min_delta:
+        if _auroc_improved(val_auroc, best_val_auroc, min_delta):
             best_val_auroc = val_auroc
             best_val_auprc = val_auprc
             best_val_balanced_accuracy = val_balanced_accuracy
@@ -887,6 +1028,7 @@ def _train_classification_fold(
         device,
         return_predictions=True,
         verbosity=verbosity,
+        amp=amp_mode,
         task="classification",
     )
     _write_classification_predictions(
@@ -907,8 +1049,7 @@ def _train_classification_fold(
         "test_balanced_accuracy": float(test_results["balanced_accuracy"]),
         "best_epoch": int(best_epoch),
     }
-    with open(osp.join(fold_output_dir, "fold_result.json"), "w") as f:
-        json.dump(result, f, indent=2)
+    _dump_json(osp.join(fold_output_dir, "fold_result.json"), result)
 
     log(
         verbosity,
@@ -1062,7 +1203,8 @@ def _aggregate_classification_results(
             result = json.load(handle)
         fold_results.append(result)
         for name in metric_names:
-            collected[name].append(float(result[name]))
+            raw = result[name]
+            collected[name].append(float("nan") if raw is None else float(raw))
 
     def _mean_std(values: List[float]) -> Tuple[float, float]:
         if not values:
@@ -1091,8 +1233,7 @@ def _aggregate_classification_results(
         "fold_details": fold_results,
         "config": config,
     }
-    with open(osp.join(output_dir, "summary.json"), "w") as handle:
-        json.dump(summary, handle, indent=2, ensure_ascii=False)
+    _dump_json(osp.join(output_dir, "summary.json"), summary)
 
     all_predictions = []
     for fold in range(1, n_splits + 1):

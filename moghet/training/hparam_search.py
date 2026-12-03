@@ -5,14 +5,17 @@ Cox survival stays the default trainer. This module is optional: nothing
 under ``training.train`` or ``training.train_multi_gpu`` imports it, and
 Optuna is imported only when a search actually starts.
 
-The objective is validation AUROC on one donor-grouped holdout. AUPRC and
-balanced accuracy are recorded and are not the objective. GNN widths stay
-at the survival-backbone defaults. The search covers learning rate, weight
-decay, dropout, a positive-class weight, and batch size.
+The objective is validation AUROC on one donor-grouped selection holdout.
+AUPRC and balanced accuracy are recorded and are not the objective. GNN
+widths stay at the survival-backbone defaults. The search covers learning
+rate, weight decay, dropout, a positive-class weight, and batch size.
 
 Short trials use ``--max-epochs`` with early stopping on validation AUROC
 and Optuna's median pruner. One full retrain then uses the best parameters
 for ``--retrain-epochs`` (the same 200-epoch budget as ``training.train``).
+That retrain still early-stops on the selection holdout. A separate
+donor-grouped test split, never used to choose hyperparameters, is scored
+afterwards and stored as ``test_auroc``.
 
 Run from the ``moghet/`` directory, after
 ``python -m data_processing.prepare_classification --dataset BRCA``::
@@ -52,7 +55,7 @@ from models import HierarchicalGNNModel
 from training.engine import evaluate, train_one_epoch
 from training.fold_train import build_config, load_classification_samples, set_seed
 from training.loss import bce_pos_weight_from_labels
-from training.splits import grouped_train_test_split
+from training.splits import grouped_train_test_split, grouped_train_val_test_split
 from training.verbosity import log, parse_verbosity
 
 
@@ -128,7 +131,14 @@ def suggest_trial_params(trial: Any, max_batch_size: int) -> Dict[str, Any]:
     dict
         ``lr``, ``weight_decay``, ``dropout``, ``batch_size``,
         ``pos_weight_mode``, and ``pos_weight_scale``.
+        ``pos_weight_scale`` is sampled only when the mode is ``scaled``.
+        Otherwise it is 1 and is not an Optuna dimension.
     """
+    mode = trial.suggest_categorical("pos_weight_mode", list(_POS_WEIGHT_MODES))
+    if mode == "scaled":
+        scale = trial.suggest_float("pos_weight_scale", 0.25, 4.0, log=True)
+    else:
+        scale = 1.0
     return {
         "lr": trial.suggest_float("lr", 1e-5, 1e-3, log=True),
         "weight_decay": trial.suggest_float("weight_decay", 1e-6, 1e-2, log=True),
@@ -136,12 +146,8 @@ def suggest_trial_params(trial: Any, max_batch_size: int) -> Dict[str, Any]:
         "batch_size": trial.suggest_categorical(
             "batch_size", batch_size_choices(max_batch_size)
         ),
-        "pos_weight_mode": trial.suggest_categorical(
-            "pos_weight_mode", list(_POS_WEIGHT_MODES)
-        ),
-        "pos_weight_scale": trial.suggest_float(
-            "pos_weight_scale", 0.25, 4.0, log=True
-        ),
+        "pos_weight_mode": mode,
+        "pos_weight_scale": scale,
     }
 
 
@@ -295,6 +301,7 @@ def resolve_artifact_paths(
 def make_patient_grouped_holdout(
     sample_ids: Sequence[str],
     patient_ids: Sequence[str],
+    labels: Sequence[float],
     val_size: float = DEFAULT_VAL_SIZE,
     seed: int = 42,
 ) -> Tuple[np.ndarray, np.ndarray]:
@@ -306,6 +313,8 @@ def make_patient_grouped_holdout(
         Graph keys (sample barcodes).
     patient_ids : sequence of str
         Donor id for each sample. A donor is never in both arrays.
+    labels : sequence of float
+        Binary label for each sample. Both classes are kept on each side.
     val_size : float, default=0.2
         Fraction passed to ``grouped_train_test_split`` as the holdout.
     seed : int, default=42
@@ -321,6 +330,7 @@ def make_patient_grouped_holdout(
     return grouped_train_test_split(
         sample_ids,
         patient_ids,
+        labels,
         test_size=float(val_size),
         random_state=int(seed),
     )
@@ -431,6 +441,7 @@ def train_classification_holdout(
     verbosity: int = 1,
     num_workers: int = 0,
     run_dir: Optional[Path] = None,
+    test_ids: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
     """Train one classification holdout and return validation AUROC.
 
@@ -457,11 +468,16 @@ def train_classification_holdout(
         DataLoader workers.
     run_dir : pathlib.Path, optional
         When set, the best weights are written to ``best_model.pt``.
+    test_ids : sequence of str, optional
+        Untouched donor split. Scored once after training and not used for
+        early stopping or the Optuna objective.
 
     Returns
     -------
     dict
         ``val_auroc``, ``val_auprc``, ``val_balanced_accuracy``, ``best_epoch``.
+        Test keys are included only when ``test_ids`` is set. ``val_auroc``
+        is NaN when every epoch was non-finite.
     """
     if config.get("task") != "classification":
         raise ValueError("train_classification_holdout requires task='classification'")
@@ -528,10 +544,14 @@ def train_classification_holdout(
         lr=float(config["lr"]),
         weight_decay=float(config.get("weight_decay", 0.0)),
     )
-    use_amp = bool(config.get("use_amp", False))
-    scaler = torch.cuda.amp.GradScaler() if use_amp and device.type == "cuda" else None
+    amp_mode = (config.get("amp") or "off").lower()
+    scaler = (
+        torch.amp.GradScaler("cuda")
+        if amp_mode == "fp16" and device.type == "cuda"
+        else None
+    )
 
-    best_val_auroc = 0.0
+    best_val_auroc = float("nan")
     best_val_auprc = float("nan")
     best_val_balanced_accuracy = float("nan")
     best_epoch = -1
@@ -551,11 +571,16 @@ def train_classification_holdout(
             verbosity=verbosity,
             task="classification",
             pos_weight=pos_weight,
-            use_amp=use_amp,
+            amp=amp_mode,
             scaler=scaler,
         )
         val_results = evaluate(
-            model, val_loader, device, verbosity=verbosity, task="classification"
+            model,
+            val_loader,
+            device,
+            verbosity=verbosity,
+            amp=amp_mode,
+            task="classification",
         )
         val_auroc = float(val_results["auroc"])
         val_auprc = float(val_results["auprc"])
@@ -575,13 +600,19 @@ def train_classification_holdout(
                 optuna = _load_optuna()
                 raise optuna.TrialPruned()
 
-        if np.isfinite(val_auroc) and val_auroc > best_val_auroc + min_delta:
+        if not np.isfinite(val_auroc):
+            improved = False
+        elif not np.isfinite(best_val_auroc):
+            improved = True
+        else:
+            improved = val_auroc > best_val_auroc + min_delta
+        if improved:
             best_val_auroc = val_auroc
             best_val_auprc = val_auprc
             best_val_balanced_accuracy = val_balanced_accuracy
             best_epoch = epoch + 1
             early_stopping_counter = 0
-            if run_dir is not None:
+            if run_dir is not None or test_ids:
                 best_state = {
                     key: value.detach().cpu().clone()
                     for key, value in model.state_dict().items()
@@ -605,16 +636,50 @@ def train_classification_holdout(
             }
         torch.save(best_state, run_dir / "best_model.pt")
 
+    test_metrics: Dict[str, float] = {}
+    if test_ids:
+        test_id_list = [str(sample_id) for sample_id in test_ids]
+        if not test_id_list:
+            raise ValueError("test_ids was set but empty")
+        if best_state is not None:
+            model.load_state_dict(best_state)
+        with _silence_dataset_prints(verbosity):
+            test_dataset = ClassificationDataset(
+                config["data_path"], test_id_list, labels_by_sample, donor_by_sample
+            )
+        test_loader = DataLoader(
+            test_dataset,
+            batch_size=int(config["batch_size"]),
+            shuffle=False,
+            collate_fn=hierarchical_collate_fn,
+            num_workers=int(num_workers),
+        )
+        test_results = evaluate(
+            model,
+            test_loader,
+            device,
+            verbosity=verbosity,
+            amp=amp_mode,
+            task="classification",
+        )
+        test_metrics = {
+            "test_auroc": float(test_results["auroc"]),
+            "test_auprc": float(test_results["auprc"]),
+            "test_balanced_accuracy": float(test_results["balanced_accuracy"]),
+        }
+
     del model
     if device.type == "cuda":
         torch.cuda.empty_cache()
 
-    return {
+    metrics = {
         "val_auroc": float(best_val_auroc),
         "val_auprc": float(best_val_auprc),
         "val_balanced_accuracy": float(best_val_balanced_accuracy),
         "best_epoch": int(best_epoch),
     }
+    metrics.update(test_metrics)
+    return metrics
 
 
 def _json_ready(value: Any) -> Any:
@@ -638,13 +703,77 @@ def _write_json(path: Path, payload: Dict[str, Any]) -> None:
     path.write_text(json.dumps(_json_ready(payload), indent=2) + "\n")
 
 
+def _holdout_mismatches(
+    saved: Dict[str, Any],
+    seed: int,
+    val_size: float,
+    max_batch_size: int,
+) -> List[str]:
+    problems = []
+    if int(saved.get("seed", -1)) != int(seed):
+        problems.append(f"seed saved={saved.get('seed')} requested={seed}")
+    saved_val = saved.get("val_size")
+    if saved_val is None or not np.isclose(float(saved_val), float(val_size), rtol=0.0, atol=1e-8):
+        problems.append(f"val_size saved={saved_val} requested={val_size}")
+    if int(saved.get("max_batch_size", -1)) != int(max_batch_size):
+        problems.append(
+            f"max_batch_size saved={saved.get('max_batch_size')} requested={max_batch_size}"
+        )
+    for key in ("train_sample_ids", "val_sample_ids", "test_sample_ids"):
+        if not saved.get(key):
+            problems.append(f"missing {key}")
+    return problems
+
+
+def resolve_holdout_split(
+    output_dir: Path,
+    study_path: Path,
+    *,
+    seed: int,
+    val_size: float,
+    max_batch_size: int,
+    build_split,
+) -> Dict[str, Any]:
+    """Reuse ``holdout_split.json`` when a study exists, or write a new one.
+
+    A different seed, validation fraction, or batch-size cap mixes Optuna
+    trials that were scored on different splits or search grids. That case
+    raises before ``create_study(..., load_if_exists=True)`` reloads them.
+    """
+    holdout_path = Path(output_dir) / "holdout_split.json"
+    study_file = Path(study_path)
+    study_exists = study_file.is_file() and study_file.stat().st_size > 0
+    if study_exists:
+        if not holdout_path.is_file():
+            raise ValueError(
+                f"Study database {study_file} already exists but {holdout_path.name} "
+                "is missing. Refusing to resume because new trials would be mixed "
+                "with scores from an unknown split."
+            )
+        saved = json.loads(holdout_path.read_text())
+        problems = _holdout_mismatches(saved, seed, val_size, max_batch_size)
+        if problems:
+            raise ValueError(
+                "Refusing to resume the Optuna study because the holdout or "
+                "search grid does not match the saved run: " + "; ".join(problems)
+            )
+        return saved
+
+    payload = dict(build_split())
+    payload["seed"] = int(seed)
+    payload["val_size"] = float(val_size)
+    payload["max_batch_size"] = int(max_batch_size)
+    _write_json(holdout_path, payload)
+    return payload
+
+
 def _base_config(
     dataset: str,
     seed: int,
     epochs: int,
     patience: int,
     accumulation_steps: int,
-    use_amp: bool,
+    amp: str,
     output_dir: Path,
 ) -> Dict[str, Any]:
     """Build a classification config and freeze GNN widths."""
@@ -660,7 +789,7 @@ def _base_config(
         output_suffix="hpo",
         task="classification",
         accumulation_steps=accumulation_steps,
-        use_amp=use_amp,
+        amp=amp,
     )
     config["output_dir"] = str(output_dir)
     for key, value in FROZEN_GNN_WIDTHS.items():
@@ -687,7 +816,7 @@ def run_search(
     val_size: float = DEFAULT_VAL_SIZE,
     seed: int = 42,
     accumulation_steps: int = 4,
-    use_amp: bool = False,
+    amp: str = "off",
     num_workers: int = 0,
     device: Optional[str] = None,
     skip_retrain: bool = False,
@@ -722,8 +851,8 @@ def run_search(
         Split seed and TPE seed.
     accumulation_steps : int, default=4
         Gradient accumulation, same default as the trainers.
-    use_amp : bool, default=False
-        CUDA autocast when the device is CUDA.
+    amp : str, default="off"
+        Mixed precision: ``off``, ``bf16``, or ``fp16``.
     num_workers : int, default=0
         DataLoader workers.
     device : str, optional
@@ -761,7 +890,7 @@ def run_search(
         epochs=max_epochs,
         patience=patience,
         accumulation_steps=accumulation_steps,
-        use_amp=use_amp,
+        amp=amp,
         output_dir=output_dir,
     )
     labels_df = load_classification_samples(config)
@@ -772,39 +901,53 @@ def run_search(
             f"label 1 (primary tumor). Found {sorted(classes)}."
         )
 
-    train_ids, val_ids = make_patient_grouped_holdout(
-        labels_df["sample_id"].tolist(),
-        labels_df["patient_id"].tolist(),
-        val_size=val_size,
-        seed=seed,
-    )
     id_to_donor = {
         str(sample_id): str(donor)
         for sample_id, donor in zip(labels_df["sample_id"], labels_df["patient_id"])
     }
-    train_list = [str(sample_id) for sample_id in train_ids.tolist()]
-    val_list = [str(sample_id) for sample_id in val_ids.tolist()]
+
+    def _build_split() -> Dict[str, List[str]]:
+        train_ids, val_ids, test_ids = grouped_train_val_test_split(
+            labels_df["sample_id"].tolist(),
+            labels_df["patient_id"].tolist(),
+            labels_df["label"].tolist(),
+            val_size=val_size,
+            test_size=val_size,
+            random_state=seed,
+        )
+        return {
+            "train_sample_ids": [str(sample_id) for sample_id in train_ids.tolist()],
+            "val_sample_ids": [str(sample_id) for sample_id in val_ids.tolist()],
+            "test_sample_ids": [str(sample_id) for sample_id in test_ids.tolist()],
+        }
+
+    holdout_payload = resolve_holdout_split(
+        output_dir,
+        study_path,
+        seed=seed,
+        val_size=val_size,
+        max_batch_size=max_batch_size,
+        build_split=_build_split,
+    )
+    train_list = [str(sample_id) for sample_id in holdout_payload["train_sample_ids"]]
+    val_list = [str(sample_id) for sample_id in holdout_payload["val_sample_ids"]]
+    test_list = [str(sample_id) for sample_id in holdout_payload["test_sample_ids"]]
     train_donors = {id_to_donor[sample_id] for sample_id in train_list}
     val_donors = {id_to_donor[sample_id] for sample_id in val_list}
-    if train_donors & val_donors:
-        raise RuntimeError("Validation holdout leaked a donor into both sides")
+    test_donors = {id_to_donor[sample_id] for sample_id in test_list}
+    if train_donors & val_donors or train_donors & test_donors or val_donors & test_donors:
+        raise RuntimeError("Holdout leaked a donor across train, validation, and test")
 
     indexed = labels_df.set_index("sample_id")
     train_labels = indexed.reindex(train_list)["label"].to_numpy(dtype=float)
-    holdout_payload = {
-        "train_sample_ids": train_list,
-        "val_sample_ids": val_list,
-        "val_size": float(val_size),
-        "seed": int(seed),
-    }
-    _write_json(output_dir / "holdout_split.json", holdout_payload)
 
     log(verbosity, f"Dataset: {dataset} task=classification objective={OBJECTIVE_NAME}", min_level=0)
     log(verbosity, f"Device: {torch_device}", min_level=0)
     log(
         verbosity,
         f"Holdout: train={len(train_list)} donors={len(train_donors)} | "
-        f"val={len(val_list)} donors={len(val_donors)}",
+        f"val={len(val_list)} donors={len(val_donors)} | "
+        f"test={len(test_list)} donors={len(test_donors)} (not used for selection)",
         min_level=0,
     )
     log(
@@ -925,8 +1068,10 @@ def run_search(
         "holdout": {
             "n_train": len(train_list),
             "n_val": len(val_list),
+            "n_test": len(test_list),
             "n_train_donors": len(train_donors),
             "n_val_donors": len(val_donors),
+            "n_test_donors": len(test_donors),
             "val_size": float(val_size),
         },
         "retrain": None,
@@ -969,21 +1114,33 @@ def run_search(
         verbosity=verbosity,
         num_workers=num_workers,
         run_dir=retrain_dir,
+        test_ids=test_list,
     )
     payload["retrain"] = {
         "val_auroc": retrain_metrics["val_auroc"],
         "val_auprc": retrain_metrics["val_auprc"],
         "val_balanced_accuracy": retrain_metrics["val_balanced_accuracy"],
+        "test_auroc": retrain_metrics["test_auroc"],
+        "test_auprc": retrain_metrics["test_auprc"],
+        "test_balanced_accuracy": retrain_metrics["test_balanced_accuracy"],
         "best_epoch": retrain_metrics["best_epoch"],
         "epochs": int(retrain_epochs),
         "patience": int(retrain_patience),
         "checkpoint": str(retrain_dir / "best_model.pt"),
+        "selection_holdout_note": (
+            "val_auroc is optimistic validation on the same donor holdout used "
+            "to choose hyperparameters. It is not an unbiased test metric."
+        ),
+        "test_note": (
+            "test_auroc is a donor-grouped split excluded from hyperparameter "
+            "selection. Early stopping still used the selection holdout."
+        ),
     }
     _write_json(params_path, payload)
     log(
         verbosity,
-        f"Retrain {OBJECTIVE_NAME}={retrain_metrics['val_auroc']:.4f} "
-        f"val AUPRC={retrain_metrics['val_auprc']:.4f}",
+        f"Retrain selection {OBJECTIVE_NAME}={retrain_metrics['val_auroc']:.4f} "
+        f"(optimistic) test AUROC={retrain_metrics['test_auroc']:.4f}",
         min_level=0,
     )
     return payload
@@ -1077,8 +1234,10 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--amp",
-        action="store_true",
-        help="Enable CUDA automatic mixed precision",
+        type=str,
+        default="off",
+        choices=["off", "bf16", "fp16"],
+        help="Mixed precision: off (default), bf16, or fp16",
     )
     parser.add_argument(
         "--dataloader-workers",
@@ -1129,7 +1288,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         val_size=args.val_size,
         seed=args.seed,
         accumulation_steps=args.accumulation_steps,
-        use_amp=args.amp,
+        amp=args.amp,
         num_workers=args.dataloader_workers,
         device=args.device,
         skip_retrain=args.skip_retrain,

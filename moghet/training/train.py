@@ -80,8 +80,10 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--amp",
-        action="store_true",
-        help="Enable CUDA automatic mixed precision",
+        type=str,
+        default="off",
+        choices=["off", "bf16", "fp16"],
+        help="Mixed precision: off (default), bf16, or fp16",
     )
     parser.add_argument("--smoke-test", action="store_true", help="Quick test mode")
     parser.add_argument(
@@ -152,7 +154,7 @@ def main() -> None:
         output_suffix=args.output_suffix,
         task=args.task,
         accumulation_steps=args.accumulation_steps,
-        use_amp=args.amp,
+        amp=args.amp,
         pos_weight=args.pos_weight,
     )
     os.makedirs(config["output_dir"], exist_ok=True)
@@ -185,6 +187,7 @@ def main() -> None:
             _, fold_splits = prepare_grouped_cv_splits(
                 labels_df["sample_id"].tolist(),
                 labels_df["patient_id"].tolist(),
+                labels_df["label"].tolist(),
                 n_splits=config["n_splits"],
                 test_size=config["test_size"],
                 random_state=config["random_state"],
