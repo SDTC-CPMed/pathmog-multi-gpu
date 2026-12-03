@@ -32,6 +32,58 @@ import json
 import os.path as osp
 import shutil
 
+_ZONE_PLACEHOLDERS = {
+    "nan",
+    "none",
+    "null",
+    "<na>",
+    "[not available]",
+    "[unknown]",
+    "[not applicable]",
+    "[discrepancy]",
+}
+
+
+def _strip_stage_code(codes: pd.Series) -> pd.Series:
+    """Strip surrounding whitespace from clinical code strings.
+
+    Missing values stay missing. Casting the whole series with ``astype(str)``
+    would turn those into the literal ``"nan"`` and hide them from ``.map``.
+    """
+    return codes.map(lambda code: code.strip() if isinstance(code, str) else code)
+
+
+def _one_hot_zone_of_origin(zone: pd.Series) -> pd.DataFrame:
+    """Encode prostate zone labels as indicators.
+
+    ``pd.factorize`` assigned arbitrary row-order integers and treated the
+    string ``"nan"`` as a real zone. Missing values and placeholders stay
+    all-zero, so the column is not an ordinal code for ``StandardScaler``.
+
+    Parameters
+    ----------
+    zone : pd.Series
+        Raw ``zone_of_origin`` values.
+
+    Returns
+    -------
+    pd.DataFrame
+        One 0/1 column per observed zone label, aligned to ``zone.index``.
+    """
+    def clean(value):
+        if pd.isna(value):
+            return np.nan
+        text = str(value).strip()
+        if not text or text.lower() in _ZONE_PLACEHOLDERS:
+            return np.nan
+        return text
+
+    cleaned = zone.map(clean)
+    indicators = pd.get_dummies(cleaned, prefix="zone_of_origin", dtype=int)
+    indicators.columns = [column.replace(" ", "_") for column in indicators.columns]
+    return indicators.reindex(zone.index)
+
+
 class HierarchicalGraphBuilder:
     """
     层次化图数据构建器。
@@ -173,8 +225,14 @@ class HierarchicalGraphBuilder:
         self.patient_gene_mutation = load_wide_format_csv(osp.join(self.input_path, 'patient_gene_mutation.csv'), "基因突变")
         self.patient_gene_cnv = load_wide_format_csv(osp.join(self.input_path, 'patient_gene_cnv.csv'), "CNV")
         
-        # 加载患者临床特征
-        patient_file = os.path.join(self.input_path, 'patient_clinical_features.csv')
+        # 加载患者临床特征。优先读 raw：patient_clinical_features.csv 会被
+        # 本模块写成简化列，旧目录里它还可能是指向 raw 的符号链接。
+        raw_clinical = os.path.join(self.input_path, 'patient_clinical_features_raw.csv')
+        simplified_clinical = os.path.join(self.input_path, 'patient_clinical_features.csv')
+        if os.path.exists(raw_clinical):
+            patient_file = raw_clinical
+        else:
+            patient_file = simplified_clinical
         if os.path.exists(patient_file):
             self.patient_features = pd.read_csv(patient_file, index_col=0)
             if self.patient_features.index.has_duplicates:
@@ -452,6 +510,9 @@ class HierarchicalGraphBuilder:
             if patient_ids_with_graphs:
                 aligned_clinical = simplified_clinical_df.reindex(patient_ids_with_graphs)
                 clinical_path = osp.join(self.output_path, 'patient_clinical_features.csv')
+                # to_csv follows a symlink and would overwrite the raw table.
+                if os.path.islink(clinical_path):
+                    os.unlink(clinical_path)
                 aligned_clinical.to_csv(clinical_path)
                 print(f"对齐后的【简化】临床特征已保存到: {clinical_path}")
             else:
@@ -509,6 +570,8 @@ class HierarchicalGraphBuilder:
         elif self.dataset_name == "LGG":
             # LGG（低级别胶质瘤）数据集的临床特征简化逻辑
             simplified_df = self._simplify_lgg_features(df)
+        elif self.dataset_name == "PRAD":
+            simplified_df = self._simplify_prad_features(df)
         else:
             # 默认的通用特征简化逻辑
             simplified_df = self._simplify_general_features(df)
@@ -1574,6 +1637,68 @@ class HierarchicalGraphBuilder:
         
         return simplified_df
 
+    def _simplify_prad_features(self, df):
+        """PRAD (prostate adenocarcinoma) clinical feature encoding."""
+        simplified_df = pd.DataFrame(index=df.index)
+
+        if "age_at_initial_pathologic_diagnosis" in df.columns:
+            simplified_df["age_at_initial_pathologic_diagnosis"] = pd.to_numeric(
+                df["age_at_initial_pathologic_diagnosis"], errors="coerce"
+            ).fillna(0)
+        else:
+            simplified_df["age_at_initial_pathologic_diagnosis"] = 0
+
+        t_map = {f"T{i}": i for i in range(1, 5)}
+        t_map.update({f"T{i}a": i for i in range(1, 5)})
+        t_map.update({f"T{i}b": i for i in range(1, 5)})
+        t_map.update({f"T{i}c": i for i in range(1, 5)})
+        t_map.update({"TX": 0, "T0": 0})
+        if "pathologic_T" in df.columns:
+            simplified_df["T_stage"] = (
+                _strip_stage_code(df["pathologic_T"]).map(t_map).fillna(0).astype(int)
+            )
+        else:
+            simplified_df["T_stage"] = 0
+
+        n_map = {"N0": 0, "N1": 1, "N2": 2, "N3": 3, "NX": 0}
+        if "pathologic_N" in df.columns:
+            simplified_df["N_stage"] = (
+                _strip_stage_code(df["pathologic_N"]).map(n_map).fillna(0).astype(int)
+            )
+        else:
+            simplified_df["N_stage"] = 0
+
+        if "gleason_score" in df.columns:
+            simplified_df["gleason_score"] = pd.to_numeric(
+                df["gleason_score"], errors="coerce"
+            ).fillna(0)
+        else:
+            simplified_df["gleason_score"] = 0
+
+        if "psa_value" in df.columns:
+            simplified_df["psa_value"] = pd.to_numeric(
+                df["psa_value"], errors="coerce"
+            ).fillna(0)
+        else:
+            simplified_df["psa_value"] = 0
+
+        residual_map = {
+            "R0": 0, "R1": 1, "R2": 2, "RX": 0,
+            "[Not Available]": 0, "[Unknown]": 0, "[Not Applicable]": 0,
+        }
+        if "residual_tumor" in df.columns:
+            simplified_df["residual_tumor"] = (
+                _strip_stage_code(df["residual_tumor"]).map(residual_map).fillna(0).astype(int)
+            )
+        else:
+            simplified_df["residual_tumor"] = 0
+
+        if "zone_of_origin" in df.columns:
+            zone_indicators = _one_hot_zone_of_origin(df["zone_of_origin"])
+            simplified_df = pd.concat([simplified_df, zone_indicators], axis=1)
+
+        return simplified_df.fillna(0)
+
     def _simplify_general_features(self, df):
         """通用数据集的临床特征简化逻辑"""
         # 选择基本的临床特征
@@ -1608,7 +1733,7 @@ def main():
     parser = argparse.ArgumentParser(description="构建层次化图神经网络数据")
     parser.add_argument('--dataset', type=str, default='BRCA', 
                        choices=['BRCA', 'LUAD', 'COAD', 'GBM', 'KIRC', 'LUNG', 'OV', 'SKCM', 'LIHC',
-                               'LUSC', 'STAD', 'UCEC', 'HNSC', 'PAAD', 'LGG'], 
+                               'LUSC', 'STAD', 'UCEC', 'HNSC', 'PAAD', 'LGG', 'PRAD'], 
                        help='数据集名称 (默认: BRCA)')
     parser.add_argument('--input_path', type=str, default=None,
                        help='输入数据路径 (默认: moghet/data/processed/{dataset})')
