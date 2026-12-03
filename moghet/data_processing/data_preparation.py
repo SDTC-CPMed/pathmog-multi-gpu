@@ -482,8 +482,10 @@ class DataPreparation:
         -------
         pd.DataFrame or None
             ``OS`` and ``OS.time`` indexed by standardized patient id, or
-            ``None`` when the OS columns are absent. Rows with ``OS`` outside
-            ``{0, 1}`` or ``OS.time <= 0`` are removed before deduplication.
+            ``None`` when the OS columns are absent. Rows with a missing
+            patient id, ``OS`` outside ``{0, 1}``, or ``OS.time <= 0`` are
+            removed before deduplication. ``OS`` is an integer so a NaN
+            earlier in the column does not leave ``0.0`` / ``1.0``.
 
         Raises
         ------
@@ -502,6 +504,8 @@ class DataPreparation:
                 f"or 'sample', found columns: {list(surv_df.columns)}"
             )
 
+        indexed = indexed[indexed.index.notna()]
+
         if not {"OS", "OS.time"}.issubset(indexed.columns):
             return None
 
@@ -510,6 +514,7 @@ class DataPreparation:
         valid["OS.time"] = pd.to_numeric(valid["OS.time"], errors="coerce")
         valid = valid.dropna(subset=["OS", "OS.time"])
         valid = valid.loc[valid["OS"].isin([0, 1]) & (valid["OS.time"] > 0)]
+        valid["OS"] = valid["OS"].astype(int)
         valid.index = [self._standardize_patient_id(pid) for pid in valid.index]
         valid = valid[~valid.index.duplicated(keep="first")]
         return valid

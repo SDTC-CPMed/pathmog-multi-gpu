@@ -44,6 +44,15 @@ _ZONE_PLACEHOLDERS = {
 }
 
 
+def _strip_stage_code(codes: pd.Series) -> pd.Series:
+    """Strip surrounding whitespace from clinical code strings.
+
+    Missing values stay missing. Casting the whole series with ``astype(str)``
+    would turn those into the literal ``"nan"`` and hide them from ``.map``.
+    """
+    return codes.map(lambda code: code.strip() if isinstance(code, str) else code)
+
+
 def _one_hot_zone_of_origin(zone: pd.Series) -> pd.DataFrame:
     """Encode prostate zone labels as indicators.
 
@@ -1645,13 +1654,17 @@ class HierarchicalGraphBuilder:
         t_map.update({f"T{i}c": i for i in range(1, 5)})
         t_map.update({"TX": 0, "T0": 0})
         if "pathologic_T" in df.columns:
-            simplified_df["T_stage"] = df["pathologic_T"].map(t_map).fillna(0).astype(int)
+            simplified_df["T_stage"] = (
+                _strip_stage_code(df["pathologic_T"]).map(t_map).fillna(0).astype(int)
+            )
         else:
             simplified_df["T_stage"] = 0
 
         n_map = {"N0": 0, "N1": 1, "N2": 2, "N3": 3, "NX": 0}
         if "pathologic_N" in df.columns:
-            simplified_df["N_stage"] = df["pathologic_N"].map(n_map).fillna(0).astype(int)
+            simplified_df["N_stage"] = (
+                _strip_stage_code(df["pathologic_N"]).map(n_map).fillna(0).astype(int)
+            )
         else:
             simplified_df["N_stage"] = 0
 
@@ -1675,7 +1688,7 @@ class HierarchicalGraphBuilder:
         }
         if "residual_tumor" in df.columns:
             simplified_df["residual_tumor"] = (
-                df["residual_tumor"].map(residual_map).fillna(0).astype(int)
+                _strip_stage_code(df["residual_tumor"]).map(residual_map).fillna(0).astype(int)
             )
         else:
             simplified_df["residual_tumor"] = 0

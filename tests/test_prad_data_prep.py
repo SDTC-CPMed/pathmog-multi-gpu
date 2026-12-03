@@ -1,13 +1,18 @@
 """Clinical-prep regressions that do not need TCGA matrices."""
 
+import sys
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 import pytest
 
-from moghet.data_processing.build_hetero_graph import HierarchicalGraphBuilder
-from moghet.data_processing.data_preparation import DataPreparation
+MOGHET = Path(__file__).resolve().parents[1] / "moghet"
+if str(MOGHET) not in sys.path:
+    sys.path.insert(0, str(MOGHET))
+
+from data_processing.build_hetero_graph import HierarchicalGraphBuilder  # noqa: E402
+from data_processing.data_preparation import DataPreparation  # noqa: E402
 
 
 def _prep(tmp_path: Path) -> DataPreparation:
@@ -48,6 +53,19 @@ def test_survival_filter_runs_before_patient_dedup(tmp_path):
     assert list(parsed_patient.index) == ["TCGA-A1-A0SB"]
     assert parsed_patient.loc["TCGA-A1-A0SB", "OS"] == 1
     assert parsed_patient.loc["TCGA-A1-A0SB", "OS.time"] == 40
+    assert parsed_patient["OS"].dtype.kind in "iu"
+
+    with_missing_id = pd.DataFrame(
+        {
+            "_PATIENT": [np.nan, "TCGA-A1-A0SF"],
+            "OS": [1, 0],
+            "OS.time": [10, 12],
+        }
+    )
+    parsed_missing = prep._parse_independent_survival(with_missing_id)
+    assert list(parsed_missing.index) == ["TCGA-A1-A0SF"]
+    assert parsed_missing.loc["TCGA-A1-A0SF", "OS"] == 0
+    assert parsed_missing["OS"].dtype.kind in "iu"
 
 
 def test_survival_table_without_id_column_fails(tmp_path):
@@ -106,6 +124,15 @@ def test_zone_of_origin_is_not_ordinal(tmp_path):
     assert simplified.loc["TCGA-AA-0003", zone_cols].sum() == 0
     assert simplified.loc["TCGA-AA-0001", "T_stage"] == 2
     assert simplified.loc["TCGA-AA-0002", "T_stage"] == 3
+
+    padded = _prad_raw()
+    padded.loc["TCGA-AA-0001", "pathologic_T"] = " T2c "
+    padded.loc["TCGA-AA-0001", "pathologic_N"] = " N1 "
+    padded.loc["TCGA-AA-0001", "residual_tumor"] = " R1 "
+    padded_simplified = builder._simplify_prad_features(padded)
+    assert padded_simplified.loc["TCGA-AA-0001", "T_stage"] == 2
+    assert padded_simplified.loc["TCGA-AA-0001", "N_stage"] == 1
+    assert padded_simplified.loc["TCGA-AA-0001", "residual_tumor"] == 1
 
 
 def _rebuild(directory: Path, dataset: str) -> None:
