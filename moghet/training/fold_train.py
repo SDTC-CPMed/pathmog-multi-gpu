@@ -71,6 +71,8 @@ def build_config(
     smoke_test: bool = False,
     output_suffix: str = "model",
     num_pathways: Optional[int] = None,
+    accumulation_steps: int = 4,
+    amp: str = "off",
 ) -> Dict[str, Any]:
     """
     Build the training config dict shared by trainers.
@@ -79,7 +81,17 @@ def build_config(
     ----------
     output_suffix : str
         Suffix after dataset name in results/<dataset>_<suffix>.
+    accumulation_steps : int
+        Gradient accumulation steps (default 4, same as historical hardcoded value).
+    amp : str
+        Mixed precision: 'off' (default), 'bf16', or 'fp16'.
     """
+    amp = (amp or "off").lower()
+    if amp not in {"off", "bf16", "fp16"}:
+        raise ValueError(f"amp must be off|bf16|fp16, got {amp!r}")
+    if accumulation_steps < 1:
+        raise ValueError(f"accumulation_steps must be >= 1, got {accumulation_steps}")
+
     processed_data_dir = osp.join(project_root, "data", "processed", dataset_name)
     if num_pathways is None:
         with open(osp.join(processed_data_dir, "id_mappings.json"), "r") as f:
@@ -103,7 +115,8 @@ def build_config(
         "n_splits": 2 if smoke_test else n_folds,
         "test_size": 0.2,
         "random_state": seed,
-        "accumulation_steps": 4,
+        "accumulation_steps": int(accumulation_steps),
+        "amp": amp,
         "smoke_test": smoke_test,
         "model_params": {
             "num_pathways": num_pathways,
@@ -389,11 +402,19 @@ def train_one_fold(
     checkpoint_file = osp.join(fold_output_dir, "checkpoint.pt")
     best_model_file = osp.join(fold_output_dir, "best_model.pt")
 
+    amp_mode = (config.get("amp") or "off").lower()
+    scaler = None
+    if amp_mode == "fp16" and device.type == "cuda":
+        scaler = torch.amp.GradScaler("cuda")
+
     if resume and osp.exists(checkpoint_file):
         checkpoint = torch.load(checkpoint_file, map_location=device, weights_only=False)
         model.load_state_dict(checkpoint["model_state_dict"])
         if checkpoint.get("optimizer_state_dict") is not None:
             optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
+        scaler_state = checkpoint.get("scaler_state_dict")
+        if scaler is not None and scaler_state:
+            scaler.load_state_dict(scaler_state)
         start_epoch = int(checkpoint["epoch"])
         best_val_c_index = float(checkpoint["best_val_c_index"])
         best_val_auc = float(checkpoint["best_val_auc"])
@@ -406,6 +427,12 @@ def train_one_fold(
             min_level=0,
         )
 
+    log(
+        verbosity,
+        f"[Fold {fold}] amp={amp_mode} accumulation_steps={config['accumulation_steps']}",
+        min_level=0,
+    )
+
     for epoch in range(start_epoch, config["epochs"]):
         train_loss = train_one_epoch(
             model,
@@ -414,8 +441,12 @@ def train_one_fold(
             device,
             config["accumulation_steps"],
             verbosity=verbosity,
+            amp=amp_mode,
+            scaler=scaler,
         )
-        val_results = evaluate(model, val_loader, device, verbosity=verbosity)
+        val_results = evaluate(
+            model, val_loader, device, verbosity=verbosity, amp=amp_mode
+        )
         val_c_index = val_results["c_index"]
         val_auc = val_results["auc"]
 
@@ -458,6 +489,7 @@ def train_one_fold(
                 "best_val_auc": best_val_auc,
                 "best_epoch": best_epoch,
                 "early_stopping_counter": early_stopping_counter,
+                "scaler_state_dict": None if scaler is None else scaler.state_dict(),
             },
             checkpoint_file,
         )
@@ -473,7 +505,12 @@ def train_one_fold(
 
     model.load_state_dict(torch.load(best_model_file, map_location=device, weights_only=False))
     test_results = evaluate(
-        model, test_loader, device, return_predictions=True, verbosity=verbosity
+        model,
+        test_loader,
+        device,
+        return_predictions=True,
+        verbosity=verbosity,
+        amp=amp_mode,
     )
     test_c_index = test_results["c_index"]
     test_auc = test_results["auc"]

@@ -2,6 +2,36 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+
+def finite_cap(dtype: torch.dtype) -> float:
+    """Largest +/-inf stand-in this dtype can store.
+
+    1e6 overflows float16 (maximum finite value is 65504).
+    """
+    if not dtype.is_floating_point:
+        return 1e6
+    return float(min(1e6, torch.finfo(dtype).max / 2))
+
+
+def safe_eps(dtype: torch.dtype) -> float:
+    """Epsilon that stays non-zero in ``dtype``.
+
+    1e-8 underflows to 0 in float16.
+    """
+    eps = 1e-8
+    if dtype.is_floating_point:
+        tiny = float(torch.finfo(dtype).tiny)
+        if eps < tiny:
+            return tiny
+    return eps
+
+
+def safe_nan_to_num(tensor: torch.Tensor, nan: float = 0.0) -> torch.Tensor:
+    """Replace NaN/Inf without writing a magnitude the dtype cannot hold."""
+    cap = finite_cap(tensor.dtype)
+    return torch.nan_to_num(tensor, nan=nan, posinf=cap, neginf=-cap)
+
+
 class HierarchicalOmicsModulation(nn.Module):
     """
     分层组学调制 (HOM) 模块。
@@ -45,15 +75,15 @@ class HierarchicalOmicsModulation(nn.Module):
         # 检查输入是否包含NaN或无穷大
         if torch.isnan(gene_features).any() or torch.isinf(gene_features).any():
             print("警告: HOM模块检测到输入gene_features包含NaN或无穷大值")
-            gene_features = torch.nan_to_num(gene_features, nan=0.0, posinf=1e6, neginf=-1e6)
+            gene_features = safe_nan_to_num(gene_features)
         
         if torch.isnan(pathway_context).any() or torch.isinf(pathway_context).any():
             print("警告: HOM模块检测到输入pathway_context包含NaN或无穷大值")
-            pathway_context = torch.nan_to_num(pathway_context, nan=0.0, posinf=1e6, neginf=-1e6)
+            pathway_context = safe_nan_to_num(pathway_context)
         
         if torch.isnan(clinical_context).any() or torch.isinf(clinical_context).any():
             print("警告: HOM模块检测到输入clinical_context包含NaN或无穷大值")
-            clinical_context = torch.nan_to_num(clinical_context, nan=0.0, posinf=1e6, neginf=-1e6)
+            clinical_context = safe_nan_to_num(clinical_context)
         
         # 1. 将原始多组学特征拆分为核心信号和调制信号
         expression_signal = gene_features[:, 0:1] # [N_genes, 1]

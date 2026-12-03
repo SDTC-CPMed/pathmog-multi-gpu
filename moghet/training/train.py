@@ -57,6 +57,19 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--lr", type=float, default=1e-4, help="Learning rate")
     parser.add_argument("--n-folds", type=int, default=5, help="Number of cross-validation folds")
     parser.add_argument("--patience", type=int, default=20, help="Early stopping patience")
+    parser.add_argument(
+        "--accumulation-steps",
+        type=int,
+        default=4,
+        help="Gradient accumulation steps (default 4)",
+    )
+    parser.add_argument(
+        "--amp",
+        type=str,
+        default="off",
+        choices=["off", "bf16", "fp16"],
+        help="Mixed precision: off (default), bf16, or fp16",
+    )
     parser.add_argument("--smoke-test", action="store_true", help="Quick test mode")
     parser.add_argument(
         "--device",
@@ -123,6 +136,8 @@ def main() -> None:
         patience=args.patience,
         smoke_test=args.smoke_test,
         output_suffix=args.output_suffix,
+        accumulation_steps=args.accumulation_steps,
+        amp=args.amp,
     )
     os.makedirs(config["output_dir"], exist_ok=True)
     log(verbosity, f"Output directory: {config['output_dir']}", min_level=0)
