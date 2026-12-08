@@ -222,6 +222,15 @@ def parse_args() -> argparse.Namespace:
         help="survival (Cox, default) or classification (BCE tumor vs normal)",
     )
     parser.add_argument(
+        "--cls-dirname",
+        type=str,
+        default=None,
+        help=(
+            "Classification input directory under data/processed. "
+            "Default: <DATASET>_cls. Use PRAD_gtex_cls for the Toil GTEx run."
+        ),
+    )
+    parser.add_argument(
         "--pos-weight",
         type=float,
         default=None,
@@ -319,6 +328,7 @@ def main() -> None:
         accumulation_steps=args.accumulation_steps,
         amp=args.amp,
         pos_weight=args.pos_weight,
+        cls_dirname=args.cls_dirname,
     )
     os.makedirs(config["output_dir"], exist_ok=True)
 

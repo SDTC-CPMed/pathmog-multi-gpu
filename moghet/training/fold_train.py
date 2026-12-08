@@ -198,6 +198,7 @@ def build_config(
     accumulation_steps: int = 4,
     amp: str = "off",
     pos_weight: Optional[float] = None,
+    cls_dirname: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Build the training config dict shared by trainers.
@@ -231,7 +232,12 @@ def build_config(
         if not np.isfinite(pos_weight) or pos_weight <= 0:
             raise ValueError("pos_weight must be a positive finite number")
 
-    dataset_dir = dataset_name if task == "survival" else f"{dataset_name}_cls"
+    if task == "classification" and cls_dirname:
+        dataset_dir = str(cls_dirname)
+        if any(sep in dataset_dir for sep in ("/", "\\")) or dataset_dir in {".", ".."}:
+            raise ValueError(f"cls_dirname must be a single directory name, got {cls_dirname!r}")
+    else:
+        dataset_dir = dataset_name if task == "survival" else f"{dataset_name}_cls"
     processed_data_dir = osp.join(project_root, "data", "processed", dataset_dir)
     if num_pathways is None:
         with open(osp.join(processed_data_dir, "id_mappings.json"), "r") as f:
