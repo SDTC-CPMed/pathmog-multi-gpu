@@ -1,21 +1,24 @@
 #!/usr/bin/env bash
-#SBATCH -A naiss2026-4-2046-gpu
 #SBATCH -p gpu
 #SBATCH --gpus=1
 #SBATCH -t 01:00:00
 #SBATCH -J prad-gtex-smoke
-#SBATCH -o /nobackup/proj/disk/protwin/shared/results/logs/%x-%j.out
-#SBATCH -e /nobackup/proj/disk/protwin/shared/results/logs/%x-%j.err
+#SBATCH -o prad-gtex-smoke-%j.out
+#SBATCH -e prad-gtex-smoke-%j.err
 
 # Smoke test for TCGA PRAD primary tumor vs GTEx prostate normal.
 # Graphs must already be in $MOGHET_ROOT/data/processed/PRAD_gtex_cls.
 # The trainer must include --cls-dirname (this repo after the Toil prep).
+# Pass the allocation at submit time:
+#   sbatch -A <project> jobs/arrhenius/train_prad_gtex_smoke.sh
+#
+#   export MOGHET_ROOT=/path/to/pathmog-multi-gpu/moghet
+#   export PATHMOG_VENV=/path/to/pathmog-venv   # optional
 
 set -euo pipefail
-mkdir -p /nobackup/proj/disk/protwin/shared/results/logs
 
 if [[ -z "${MOGHET_ROOT:-}" ]]; then
-  echo "ERROR: set MOGHET_ROOT to the moghet/ directory." >&2
+  echo "ERROR: set MOGHET_ROOT to the moghet/ directory (git clone)." >&2
   exit 1
 fi
 
@@ -24,8 +27,6 @@ module load GPU/PyTorch/2.9.1-CUDA-12.9.1-eb
 if [[ -n "${PATHMOG_VENV:-}" ]]; then
   # shellcheck source=/dev/null
   source "$PATHMOG_VENV/bin/activate"
-else
-  source /nobackup/proj/disk/protwin/shared/apps/pathmog-venv/bin/activate
 fi
 
 cd "$MOGHET_ROOT"

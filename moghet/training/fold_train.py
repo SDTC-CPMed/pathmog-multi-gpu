@@ -179,6 +179,40 @@ def limit_smoke_classification_labels(
 
 
 _TASKS = ("survival", "classification")
+_DEFAULT_RESULT_SUFFIXES = {"model", "multi_gpu"}
+
+
+def resolve_cls_dirname(task: str, cls_dirname: Optional[str]) -> Optional[str]:
+    """Return a classification directory name, or ``None`` when unset.
+
+    Parameters
+    ----------
+    task : str
+        ``survival`` or ``classification``.
+    cls_dirname : str, optional
+        Name under ``data/processed``. Blank text and paths are rejected.
+        A value is rejected unless ``task`` is classification.
+
+    Returns
+    -------
+    str or None
+        Stripped directory name.
+    """
+    if cls_dirname is None:
+        return None
+    text = str(cls_dirname).strip()
+    if text == "":
+        raise ValueError("cls_dirname must not be blank.")
+    if task != "classification":
+        raise ValueError(
+            "cls_dirname is only used for classification. "
+            f"Got task {task!r} and cls_dirname {text!r}."
+        )
+    if any(sep in text for sep in ("/", "\\")) or text in {".", ".."}:
+        raise ValueError(
+            f"cls_dirname must be a single directory name, got {text!r}"
+        )
+    return text
 
 
 def build_config(
@@ -217,6 +251,14 @@ def build_config(
     pos_weight : float, optional
         BCE positive-class weight. ``None`` computes ``n_neg / n_pos`` on each
         train fold.
+    cls_dirname : str, optional
+        Classification directory under ``data/processed``. ``None`` uses
+        ``<DATASET>_cls``. Blank text, ``.``, ``..``, and any name containing
+        ``/`` or ``\\`` are rejected. A value with ``task='survival'`` is
+        rejected instead of being ignored. When the directory is not the
+        default ``<DATASET>_cls`` and ``output_suffix`` is ``model`` or
+        ``multi_gpu``, results are written to ``results/<cls_dirname>`` so
+        they do not overwrite a ``<DATASET>_cls`` run.
     """
     if task not in _TASKS:
         raise ValueError(
@@ -232,12 +274,13 @@ def build_config(
         if not np.isfinite(pos_weight) or pos_weight <= 0:
             raise ValueError("pos_weight must be a positive finite number")
 
-    if task == "classification" and cls_dirname:
-        dataset_dir = str(cls_dirname)
-        if any(sep in dataset_dir for sep in ("/", "\\")) or dataset_dir in {".", ".."}:
-            raise ValueError(f"cls_dirname must be a single directory name, got {cls_dirname!r}")
+    resolved_dirname = resolve_cls_dirname(task, cls_dirname)
+    if resolved_dirname is not None:
+        dataset_dir = resolved_dirname
+    elif task == "classification":
+        dataset_dir = f"{dataset_name}_cls"
     else:
-        dataset_dir = dataset_name if task == "survival" else f"{dataset_name}_cls"
+        dataset_dir = dataset_name
     processed_data_dir = osp.join(project_root, "data", "processed", dataset_dir)
     if num_pathways is None:
         with open(osp.join(processed_data_dir, "id_mappings.json"), "r") as f:
@@ -246,7 +289,11 @@ def build_config(
 
     suffix = f"{dataset_name.lower()}_{output_suffix}"
     if task == "classification":
-        suffix = f"{suffix}_cls"
+        default_cls_dir = f"{dataset_name}_cls"
+        if dataset_dir != default_cls_dir and output_suffix in _DEFAULT_RESULT_SUFFIXES:
+            suffix = dataset_dir.lower()
+        else:
+            suffix = f"{suffix}_cls"
     if smoke_test:
         suffix = f"{suffix}_smoke"
 

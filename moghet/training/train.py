@@ -168,6 +168,10 @@ def main() -> None:
         cls_dirname=args.cls_dirname,
     )
     os.makedirs(config["output_dir"], exist_ok=True)
+    log(verbosity, f"Data path: {config['data_path']}", min_level=0)
+    if config["task"] == "classification":
+        cls_dir = osp.basename(osp.dirname(config["data_path"]))
+        log(verbosity, f"Classification directory: {cls_dir}", min_level=0)
     log(verbosity, f"Output directory: {config['output_dir']}", min_level=0)
 
     all_patient_ids = None

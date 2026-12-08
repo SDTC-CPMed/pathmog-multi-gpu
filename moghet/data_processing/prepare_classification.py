@@ -823,14 +823,23 @@ def write_outputs(
     expression: pd.DataFrame,
     cnv: pd.DataFrame,
     mutation: pd.DataFrame,
+    note: Optional[str] = None,
 ) -> None:
-    """Write ``sample_labels.csv`` and the sample-aligned omics tables."""
+    """Write ``sample_labels.csv`` and the sample-aligned omics tables.
+
+    Parameters
+    ----------
+    note : str, optional
+        Sentence logged with the label file. The default describes TCGA
+        adjacent normals. GTEx prep passes its own sentence so a healthy
+        GTEx class is not described as adjacent tissue.
+    """
     output_dir.mkdir(parents=True, exist_ok=True)
     label_path = output_dir / "sample_labels.csv"
     ordered = labels.loc[:, SAMPLE_LABEL_COLUMNS].copy()
     ordered["label"] = ordered["label"].astype(int)
     ordered.to_csv(label_path, index=False)
-    logger.info("%s", ADJACENT_NORMAL_NOTE)
+    logger.info("%s", ADJACENT_NORMAL_NOTE if note is None else note)
     logger.info("Wrote %d rows to %s", len(ordered), label_path)
 
     _write_table(expression, output_dir / "sample_gene_expression.csv")
