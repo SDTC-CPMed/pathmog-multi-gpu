@@ -248,8 +248,12 @@ def apply_trial_params(
     return updated
 
 
-def default_output_dir(dataset: str, package_root: Optional[Path] = None) -> Path:
-    """Return ``<moghet>/results/<dataset>_cls_hpo``.
+def default_output_dir(
+    dataset: str,
+    package_root: Optional[Path] = None,
+    cls_dirname: Optional[str] = None,
+) -> Path:
+    """Return the default Optuna run directory.
 
     Parameters
     ----------
@@ -257,8 +261,21 @@ def default_output_dir(dataset: str, package_root: Optional[Path] = None) -> Pat
         TCGA cohort code, for example ``BRCA``.
     package_root : pathlib.Path, optional
         Directory that contains ``training/``. Defaults to this package.
+    cls_dirname : str, optional
+        Classification directory under ``data/processed``. When set, the
+        default is ``results/<cls_dirname>_hpo`` so a GTEx search does not
+        write into ``<dataset>_cls_hpo``.
+
+    Returns
+    -------
+    pathlib.Path
+        ``<moghet>/results/<dataset>_cls_hpo``, or
+        ``<moghet>/results/<cls_dirname>_hpo`` when ``cls_dirname`` is set.
     """
     root = _PACKAGE_ROOT if package_root is None else Path(package_root)
+    if cls_dirname is not None and str(cls_dirname).strip():
+        name = str(cls_dirname).strip().lower()
+        return root / "results" / f"{name}_hpo"
     return root / "results" / f"{dataset.strip().lower()}_cls_hpo"
 
 
@@ -775,6 +792,7 @@ def _base_config(
     accumulation_steps: int,
     amp: str,
     output_dir: Path,
+    cls_dirname: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Build a classification config and freeze GNN widths."""
     config = build_config(
@@ -790,6 +808,7 @@ def _base_config(
         task="classification",
         accumulation_steps=accumulation_steps,
         amp=amp,
+        cls_dirname=cls_dirname,
     )
     config["output_dir"] = str(output_dir)
     for key, value in FROZEN_GNN_WIDTHS.items():
@@ -821,6 +840,7 @@ def run_search(
     device: Optional[str] = None,
     skip_retrain: bool = False,
     verbosity: int = 1,
+    cls_dirname: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Run TPE search on validation AUROC and optionally retrain the best trial.
 
@@ -861,6 +881,9 @@ def run_search(
         When True, write ``best_params.json`` without the long retrain.
     verbosity : int, default=1
         Logging level.
+    cls_dirname : str, optional
+        Directory under ``data/processed``. ``None`` reads ``<DATASET>_cls``.
+        Use ``PRAD_gtex_cls`` for the Toil GTEx graphs.
 
     Returns
     -------
@@ -892,13 +915,14 @@ def run_search(
         accumulation_steps=accumulation_steps,
         amp=amp,
         output_dir=output_dir,
+        cls_dirname=cls_dirname,
     )
     labels_df = load_classification_samples(config)
     classes = set(float(value) for value in labels_df["label"].tolist())
     if classes != {0.0, 1.0}:
         raise ValueError(
-            "Classification search needs both label 0 (adjacent normal) and "
-            f"label 1 (primary tumor). Found {sorted(classes)}."
+            "Classification search needs both label 0 and label 1. "
+            f"Found {sorted(classes)}."
         )
 
     id_to_donor = {
@@ -1165,7 +1189,16 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         type=str,
         default="BRCA",
         choices=list(_DATASETS),
-        help="TCGA cohort with a prepared <DATASET>_cls directory",
+        help="TCGA cohort with a prepared classification directory",
+    )
+    parser.add_argument(
+        "--cls-dirname",
+        type=str,
+        default=None,
+        help=(
+            "Classification input directory under data/processed. "
+            "Default: <DATASET>_cls. Use PRAD_gtex_cls for the Toil GTEx run."
+        ),
     )
     parser.add_argument(
         "--output-dir",
@@ -1173,7 +1206,8 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         default=None,
         help=(
             "Run directory for study.db, best_params.json, and the retrain. "
-            "Default: <moghet>/results/<dataset>_cls_hpo"
+            "Default: <moghet>/results/<dataset>_cls_hpo, or "
+            "<moghet>/results/<cls-dirname>_hpo when --cls-dirname is set."
         ),
     )
     parser.add_argument(
@@ -1272,7 +1306,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     output_dir = (
         Path(args.output_dir)
         if args.output_dir
-        else default_output_dir(args.dataset)
+        else default_output_dir(args.dataset, cls_dirname=args.cls_dirname)
     )
     run_search(
         args.dataset,
@@ -1293,6 +1327,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         device=args.device,
         skip_retrain=args.skip_retrain,
         verbosity=verbosity,
+        cls_dirname=args.cls_dirname,
     )
 
 
