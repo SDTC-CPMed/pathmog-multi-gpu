@@ -417,6 +417,14 @@ def test_run_search_reports_both_seeds_and_the_lower_test_score(tmp_path, monkey
             "best_epoch": 2,
         }
 
+    def build_without_cohort_files(*args, **kwargs):
+        kwargs.setdefault("num_pathways", 3)
+        return build_config(*args, **kwargs)
+
+    monkeypatch.setattr(
+        "training.hparam_search.build_config",
+        build_without_cohort_files,
+    )
     monkeypatch.setattr(
         "training.hparam_search.load_classification_samples",
         lambda config: labels,
