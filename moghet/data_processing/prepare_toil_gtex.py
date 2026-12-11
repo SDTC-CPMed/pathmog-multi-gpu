@@ -3,10 +3,11 @@
 
 """Build tumor-versus-GTEx classification graphs from the UCSC Toil recompute.
 
-The healthy class is GTEx tissue from people without cancer, not TCGA
-adjacent normal. Label 1 is a TCGA primary tumor. Label 0 is GTEx normal
-tissue of the same primary site. TCGA solid-tissue normals and metastatic
-samples are left out.
+The healthy class is GTEx tissue from people without cancer. Label 1 is a
+TCGA primary tumor. Label 0 is GTEx normal tissue of the same primary site.
+``--include-adjacent`` also puts TCGA solid-tissue normal in label 0, so
+both controls share the Toil expression scale. Metastatic samples are left
+out. Without that flag, adjacent normals stay out.
 
 Expression is ``TcgaTargetGtex_rsem_gene_tpm``: log2(TPM + 0.001), genes by
 Ensembl id. Those ids are mapped to the Hugo symbols used by the KEGG
@@ -26,6 +27,12 @@ Expected files in ``--toil-dir`` (default ``moghet/data/raw/<DATASET>_toil``):
 Run from ``moghet/``::
 
     python -m data_processing.prepare_toil_gtex --dataset PRAD --primary-site Prostate
+    python -m data_processing.prepare_toil_gtex --dataset BRCA --primary-site Breast --include-adjacent
+
+GTEx breast normals include many male donors, while TCGA breast tumors and
+adjacent normals are almost all female. A pooled breast run can therefore
+separate the classes with sex-linked genes. The prep warns when the recorded
+sex mix of the two classes differs.
 """
 
 from __future__ import annotations
@@ -60,11 +67,16 @@ EXPRESSION_NAME = "TcgaTargetGtex_rsem_gene_tpm.gz"
 
 TUMOR_SAMPLE_TYPE = "Primary Tumor"
 NORMAL_SAMPLE_TYPE = "Normal Tissue"
+ADJACENT_SAMPLE_TYPE = "Solid Tissue Normal"
 TCGA_STUDY = "TCGA"
 GTEX_STUDY = "GTEX"
 GTEX_HEALTHY_NOTE = (
     "Normal Tissue samples are GTEx donors without cancer, not adjacent "
     "normals from tumor-bearing TCGA donors."
+)
+POOLED_NORMAL_NOTE = (
+    "Label 0 combines GTEx normal tissue and TCGA solid tissue normal. "
+    "Both use Toil log2(TPM + 0.001). Metastatic samples are excluded."
 )
 
 
@@ -73,9 +85,19 @@ def default_toil_dir(dataset: str) -> Path:
     return moghet_dir() / "data" / "raw" / f"{dataset.strip().upper()}_toil"
 
 
-def default_output_dir(dataset: str) -> Path:
-    """Return ``moghet/data/processed/<DATASET>_gtex_cls``."""
-    return project_root() / "moghet" / "data" / "processed" / f"{dataset.strip().upper()}_gtex_cls"
+def default_output_dir(dataset: str, include_adjacent: bool = False) -> Path:
+    """Return the processed directory for a Toil classification build.
+
+    Parameters
+    ----------
+    dataset : str
+        Cohort code, for example ``PRAD``.
+    include_adjacent : bool, default=False
+        When True, the directory is ``<DATASET>_pooled_cls`` because label 0
+        contains both GTEx normals and TCGA adjacent normals.
+    """
+    suffix = "pooled_cls" if include_adjacent else "gtex_cls"
+    return project_root() / "moghet" / "data" / "processed" / f"{dataset.strip().upper()}_{suffix}"
 
 
 def toil_donor_id(sample_id: object) -> str:
@@ -115,14 +137,88 @@ def load_toil_phenotype(path: Path) -> pd.DataFrame:
     return frame
 
 
-def _require_both_classes(labels: pd.DataFrame, stage: str) -> None:
+def _require_both_classes(
+    labels: pd.DataFrame,
+    stage: str,
+    *,
+    include_adjacent: bool = False,
+) -> None:
     """Raise when a label table has lost the tumor class or the normal class."""
     found = {int(value) for value in labels["label"].tolist()}
     if found != {0, 1}:
+        normal_name = (
+            "non-tumor samples (GTEx normal tissue or TCGA solid tissue normal)"
+            if include_adjacent
+            else "GTEx normals"
+        )
         raise ValueError(
-            f"{stage} must contain both GTEx normals and TCGA primary tumors. "
+            f"{stage} must contain both {normal_name} and TCGA primary tumors. "
             f"Found labels {sorted(found)}."
         )
+
+
+def _reject_pooled_without_gtex(include_adjacent: bool, n_gtex: int, stage: str) -> None:
+    """Refuse a pooled build whose label 0 contains no GTEx tissue."""
+    if include_adjacent and int(n_gtex) == 0:
+        raise ValueError(
+            f"{stage} has no GTEx normal tissue. --include-adjacent pools GTEx "
+            "with adjacent normal and needs at least one GTEx sample."
+        )
+
+
+def _class_counts(labels: pd.DataFrame) -> tuple:
+    """Return tumor, GTEx, and adjacent-normal counts."""
+    return (
+        int((labels["label"] == 1).sum()),
+        int((labels["sample_type"] == NORMAL_SAMPLE_TYPE).sum()),
+        int((labels["sample_type"] == ADJACENT_SAMPLE_TYPE).sum()),
+    )
+
+
+def _warn_sex_imbalance(chosen: pd.DataFrame, primary_site: str) -> None:
+    """Warn when the two classes have different recorded sex mixes.
+
+    Parameters
+    ----------
+    chosen : pandas.DataFrame
+        Phenotype rows that will become the label table. ``_gender`` is
+        optional. Blank sexes are ignored.
+    primary_site : str
+        Site name used in the warning.
+    """
+    if "_gender" not in chosen.columns:
+        return
+    gender = _clean_text(chosen, "_gender")
+    recorded = gender[gender != ""]
+    if recorded.empty:
+        return
+    sample_type = _clean_text(chosen, "_sample_type")
+
+    def _counts(mask: pd.Series) -> Optional[tuple]:
+        values = gender.loc[mask]
+        values = values[values != ""]
+        if values.empty:
+            return None
+        female = values.str.casefold().isin({"female", "f"})
+        return int(female.sum()), int((~female).sum())
+
+    tumor = _counts(sample_type == TUMOR_SAMPLE_TYPE)
+    other = _counts(sample_type != TUMOR_SAMPLE_TYPE)
+    if tumor is None or other is None:
+        return
+    tumor_n = tumor[0] + tumor[1]
+    other_n = other[0] + other[1]
+    if abs(tumor[0] / tumor_n - other[0] / other_n) < 0.25:
+        return
+    logger.warning(
+        "Sex mix differs between classes at %s: tumors %d female / %d male, "
+        "non-tumor %d female / %d male. Sex-linked genes can separate the classes.",
+        primary_site.strip(),
+        tumor[0],
+        tumor[1],
+        other[0],
+        other[1],
+    )
 
 
 def _clean_text(frame: pd.DataFrame, column: str) -> pd.Series:
@@ -136,8 +232,9 @@ def select_toil_labels(
     phenotype: pd.DataFrame,
     primary_site: str,
     tcga_disease: Optional[str] = None,
+    include_adjacent: bool = False,
 ) -> pd.DataFrame:
-    """Keep TCGA primary tumors and GTEx normals for one primary site.
+    """Keep TCGA primary tumors and non-tumor tissue for one primary site.
 
     Parameters
     ----------
@@ -150,12 +247,17 @@ def select_toil_labels(
     tcga_disease : str, optional
         ``detailed_category`` of the TCGA disease to keep, for example
         ``Lung Adenocarcinoma``. GTEx normals stay selected by primary site.
+        Adjacent normals, when requested, are limited to the same disease.
+    include_adjacent : bool, default=False
+        When True, TCGA solid tissue normal joins GTEx normal tissue in
+        label 0. Metastatic samples stay out.
 
     Returns
     -------
     pandas.DataFrame
         Columns ``sample_id``, ``patient_id``, ``label``, ``sample_type``.
-        Label 1 is primary tumor. Label 0 is GTEx normal tissue.
+        Label 1 is primary tumor. Label 0 is GTEx normal tissue, plus
+        TCGA solid tissue normal when ``include_adjacent`` is set.
     """
     required = ["_primary_site", "_sample_type", "_study"]
     missing = [column for column in required if column not in phenotype.columns]
@@ -169,7 +271,9 @@ def select_toil_labels(
     disease = _clean_text(subset, "detailed_category")
     tumor = (study == TCGA_STUDY) & (sample_type == TUMOR_SAMPLE_TYPE)
     normal = (study == GTEX_STUDY) & (sample_type == NORMAL_SAMPLE_TYPE)
-    tcga_diseases = sorted({value for value in disease.loc[tumor].tolist() if value})
+    adjacent = (study == TCGA_STUDY) & (sample_type == ADJACENT_SAMPLE_TYPE)
+    disease_rows = tumor | adjacent if include_adjacent else tumor
+    tcga_diseases = sorted({value for value in disease.loc[disease_rows].tolist() if value})
     chosen_disease = "" if tcga_disease is None else str(tcga_disease).strip()
     if chosen_disease:
         if "detailed_category" not in phenotype.columns:
@@ -183,16 +287,25 @@ def select_toil_labels(
                 f"at primary site {primary_site.strip()!r}. Found {tcga_diseases}."
             )
         tumor = tumor & disease_match
+        adjacent = adjacent & disease_match
     elif len(tcga_diseases) > 1:
         raise ValueError(
             f"Primary site {primary_site.strip()!r} matches multiple TCGA diseases: "
             f"{tcga_diseases}. Pass tcga_disease to choose one."
         )
+    if include_adjacent:
+        normal = normal | adjacent
     chosen = subset.loc[tumor | normal].copy()
     if chosen.empty:
-        raise ValueError(
-            f"No TCGA primary tumors or GTEx normals for primary site {primary_site!r}."
+        normal_name = (
+            "GTEx normals or TCGA solid tissue normals"
+            if include_adjacent
+            else "GTEx normals"
         )
+        raise ValueError(
+            f"No TCGA primary tumors or {normal_name} for primary site {primary_site!r}."
+        )
+    _warn_sex_imbalance(chosen, primary_site)
     sample_ids = []
     for sample_id in chosen.index:
         text = standardize_sample_id(sample_id)
@@ -213,7 +326,7 @@ def select_toil_labels(
     )
     labels = labels[(labels["sample_id"] != "") & (labels["patient_id"] != "")]
     labels = labels.drop_duplicates("sample_id").sort_values("sample_id").reset_index(drop=True)
-    _require_both_classes(labels, "Toil selection")
+    _require_both_classes(labels, "Toil selection", include_adjacent=include_adjacent)
     return labels
 
 
@@ -380,8 +493,9 @@ def prepare_toil_gtex(
     output_dir: Optional[Path] = None,
     kegg_dir: Optional[Path] = None,
     tcga_disease: Optional[str] = None,
+    include_adjacent: bool = False,
 ) -> Path:
-    """Write GTEx-versus-tumor graphs for one Toil primary site.
+    """Write tumor-versus-non-tumor graphs for one Toil primary site.
 
     Parameters
     ----------
@@ -392,12 +506,15 @@ def prepare_toil_gtex(
     toil_dir : pathlib.Path, optional
         Directory with the phenotype, probe map, and TPM matrix.
     output_dir : pathlib.Path, optional
-        Defaults to ``moghet/data/processed/<DATASET>_gtex_cls``.
+        Defaults to ``moghet/data/processed/<DATASET>_gtex_cls``, or
+        ``<DATASET>_pooled_cls`` when ``include_adjacent`` is set.
     kegg_dir : pathlib.Path, optional
         KEGG directory. Defaults to the directory used by classification prep.
     tcga_disease : str, optional
         ``detailed_category`` used when the primary site covers more than
         one TCGA cancer type.
+    include_adjacent : bool, default=False
+        When True, TCGA solid tissue normal is label 0 together with GTEx.
 
     Returns
     -------
@@ -408,11 +525,16 @@ def prepare_toil_gtex(
     if not dataset:
         raise ValueError("dataset is required.")
     source = Path(toil_dir) if toil_dir is not None else default_toil_dir(dataset)
-    destination = Path(output_dir) if output_dir is not None else default_output_dir(dataset)
+    destination = (
+        Path(output_dir)
+        if output_dir is not None
+        else default_output_dir(dataset, include_adjacent=include_adjacent)
+    )
     if (destination / "patient_survival.csv").exists() and not destination.name.endswith("_cls"):
         raise ValueError(
             f"{destination} contains patient_survival.csv. Toil prep writes "
-            "to a separate <DATASET>_gtex_cls directory and does not overwrite survival outputs."
+            "to a separate <DATASET>_gtex_cls or <DATASET>_pooled_cls directory "
+            "and does not overwrite survival outputs."
         )
     phenotype_path = source / PHENOTYPE_NAME
     probemap_path = source / PROBEMAP_NAME
@@ -422,18 +544,30 @@ def prepare_toil_gtex(
             raise FileNotFoundError(f"Missing Toil file: {path}")
 
     phenotype = load_toil_phenotype(phenotype_path)
-    labels = select_toil_labels(phenotype, primary_site, tcga_disease=tcga_disease)
+    labels = select_toil_labels(
+        phenotype,
+        primary_site,
+        tcga_disease=tcga_disease,
+        include_adjacent=include_adjacent,
+    )
+    n_tumor, n_gtex, n_adjacent = _class_counts(labels)
     logger.info(
-        "Selected %d TCGA primary tumors and %d GTEx normals at %s.",
-        int((labels["label"] == 1).sum()),
-        int((labels["label"] == 0).sum()),
+        "Selected %d TCGA primary tumors, %d GTEx normals, and %d adjacent normals at %s.",
+        n_tumor,
+        n_gtex,
+        n_adjacent,
         primary_site,
     )
+    _reject_pooled_without_gtex(include_adjacent, n_gtex, "Toil selection")
+    if include_adjacent and n_adjacent == 0:
+        logger.warning("include_adjacent is set, but no solid tissue normal rows were selected.")
     expression = read_toil_expression(expression_path, labels["sample_id"])
     symbols = load_symbol_map(probemap_path)
     by_symbol = collapse_to_symbols(expression, symbols)
     labels = labels[labels["sample_id"].isin(by_symbol.index)].reset_index(drop=True)
-    _require_both_classes(labels, "Expression subset")
+    _require_both_classes(labels, "Expression subset", include_adjacent=include_adjacent)
+    _, n_gtex, _ = _class_counts(labels)
+    _reject_pooled_without_gtex(include_adjacent, n_gtex, "Expression subset")
 
     kegg = load_kegg_annotations(Path(kegg_dir) if kegg_dir is not None else resolve_kegg_dir(source))
     gene_pathway, gene_gene, genes = _relation_frames(kegg, by_symbol.columns)
@@ -452,7 +586,17 @@ def prepare_toil_gtex(
     )
     saved = set(saved_ids)
     labels = labels[labels["sample_id"].isin(saved)].reset_index(drop=True)
-    _require_both_classes(labels, "Graph writing")
+    _require_both_classes(labels, "Graph writing", include_adjacent=include_adjacent)
+    _, n_gtex, n_adjacent = _class_counts(labels)
+    _reject_pooled_without_gtex(include_adjacent, n_gtex, "Graph writing")
+    if include_adjacent and n_adjacent == 0:
+        logger.warning(
+            "include_adjacent is set, but no solid tissue normal rows remained after filtering."
+        )
+    if include_adjacent and n_gtex > 0 and n_adjacent > 0:
+        note = POOLED_NORMAL_NOTE
+    else:
+        note = GTEX_HEALTHY_NOTE
     keep = labels["sample_id"].tolist()
     expression_aligned = expression_aligned.loc[keep]
     empty = empty.loc[keep]
@@ -463,14 +607,16 @@ def prepare_toil_gtex(
         expression_aligned,
         empty,
         empty,
-        note=GTEX_HEALTHY_NOTE,
+        note=note,
     )
     write_id_mappings(destination, labels, builder)
     logger.info(
-        "Finished %s GTEx classification prep: %d tumors, %d GTEx normals, %d donors. Output: %s",
+        "Finished %s Toil classification prep: %d tumors, %d GTEx normals, "
+        "%d adjacent normals, %d donors. Output: %s",
         dataset,
         int((labels["label"] == 1).sum()),
-        int((labels["label"] == 0).sum()),
+        int((labels["sample_type"] == NORMAL_SAMPLE_TYPE).sum()),
+        int((labels["sample_type"] == ADJACENT_SAMPLE_TYPE).sum()),
         labels["patient_id"].nunique(),
         destination,
     )
@@ -481,8 +627,9 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     """CLI entry point for ``python -m data_processing.prepare_toil_gtex``."""
     parser = argparse.ArgumentParser(
         description=(
-            "Prepare TCGA primary tumor vs GTEx normal graphs from the Toil "
-            "RNA-seq recompute. Adjacent TCGA normals are not the healthy class."
+            "Prepare TCGA primary tumor vs non-tumor graphs from the Toil "
+            "RNA-seq recompute. Label 0 is GTEx normal tissue. "
+            "--include-adjacent adds TCGA solid tissue normal to that class."
         )
     )
     parser.add_argument("--dataset", required=True, help="Cohort code, for example PRAD.")
@@ -507,9 +654,21 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     parser.add_argument(
         "--output-dir",
         default=None,
-        help="Default: moghet/data/processed/<DATASET>_gtex_cls.",
+        help=(
+            "Output directory. Default: moghet/data/processed/<DATASET>_gtex_cls, "
+            "or <DATASET>_pooled_cls when --include-adjacent is set."
+        ),
     )
     parser.add_argument("--kegg-dir", default=None, help="KEGG directory. Optional.")
+    parser.add_argument(
+        "--include-adjacent",
+        action="store_true",
+        help=(
+            "Put TCGA solid tissue normal in label 0 with GTEx normal tissue. "
+            "Expression stays on the Toil TPM scale. Writes <DATASET>_pooled_cls "
+            "unless --output-dir is set."
+        ),
+    )
     args = parser.parse_args(argv)
     logging.basicConfig(
         level=logging.INFO,
@@ -522,6 +681,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         output_dir=Path(args.output_dir) if args.output_dir else None,
         kegg_dir=Path(args.kegg_dir) if args.kegg_dir else None,
         tcga_disease=args.tcga_disease,
+        include_adjacent=args.include_adjacent,
     )
 
 
