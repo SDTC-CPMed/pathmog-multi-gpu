@@ -67,6 +67,44 @@ def test_select_keeps_tumor_and_gtex_normal_only():
     assert set(labels.loc[labels["label"] == 0, "sample_type"]) == {"Normal Tissue"}
 
 
+def test_select_pools_adjacent_normal_with_gtex():
+    labels = select_toil_labels(_phenotype_rows(), "Prostate", include_adjacent=True)
+    assert "TCGA-EJ-7312-11" in set(labels["sample_id"])
+    assert "TCGA-EJ-7315-06" not in set(labels["sample_id"])
+    donors = dict(zip(labels["sample_id"], labels["patient_id"]))
+    assert donors["TCGA-EJ-7312-01"] == donors["TCGA-EJ-7312-11"] == "TCGA-EJ-7312"
+    adjacent = labels[labels["sample_id"] == "TCGA-EJ-7312-11"].iloc[0]
+    assert int(adjacent["label"]) == 0
+    assert adjacent["sample_type"] == "Solid Tissue Normal"
+    assert set(labels.loc[labels["label"] == 0, "sample_type"]) == {
+        "Normal Tissue",
+        "Solid Tissue Normal",
+    }
+
+
+def test_pooled_adjacent_follows_the_chosen_disease():
+    extra = pd.DataFrame(
+        [
+            ["TCGA-LU-0001-11", "Lung", "Solid Tissue Normal", "TCGA", "Lung Adenocarcinoma"],
+            ["TCGA-LU-0002-11", "Lung", "Solid Tissue Normal", "TCGA", "Lung Squamous Cell Carcinoma"],
+        ],
+        columns=["sample", "_primary_site", "_sample_type", "_study", "detailed_category"],
+    ).set_index("sample", drop=False)
+    phenotype = pd.concat([_phenotype_rows(), extra])
+    labels = select_toil_labels(
+        phenotype,
+        "Lung",
+        tcga_disease="Lung Adenocarcinoma",
+        include_adjacent=True,
+    )
+    assert set(labels["sample_id"]) == {
+        "TCGA-LU-0001-01",
+        "TCGA-LU-0001-11",
+        "GTEX-LUNG-0226-SM-0001",
+    }
+    assert int(labels.loc[labels["sample_id"] == "TCGA-LU-0001-11", "label"].iloc[0]) == 0
+
+
 def test_select_requires_a_disease_when_a_site_pools_cohorts():
     phenotype = _phenotype_rows()
     with pytest.raises(ValueError, match="multiple TCGA diseases"):
