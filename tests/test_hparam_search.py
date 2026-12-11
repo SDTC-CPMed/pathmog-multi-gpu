@@ -10,6 +10,7 @@ import json
 import sys
 from pathlib import Path
 
+import pandas as pd
 import pytest
 
 MOGHET = Path(__file__).resolve().parents[1] / "moghet"
@@ -26,12 +27,14 @@ from training.hparam_search import (  # noqa: E402
     OBJECTIVE_NAME,
     apply_trial_params,
     batch_size_choices,
+    lower_finite,
     make_patient_grouped_holdout,
     objective_seeds,
     parse_args,
     resolve_artifact_paths,
     resolve_holdout_split,
     resolve_pos_weight,
+    run_search,
     suggest_trial_params,
     worse_seed_record,
 )
@@ -66,6 +69,16 @@ class _RecordingTrial:
         if name == "batch_size":
             return choices[-1]
         return choices[0]
+
+
+class _RatioAtCeilingTrial(_RecordingTrial):
+    """Return the high bound for the weight-decay ratio and the low bound otherwise."""
+
+    def suggest_float(self, name, low, high, log=False):
+        self.names.append(name)
+        if name == "wd_over_lr":
+            return float(high)
+        return float(low)
 
 
 def test_survival_modules_do_not_import_optuna():
@@ -114,6 +127,9 @@ def test_weight_decay_stays_at_or_below_the_learning_rate(tmp_path):
     params = suggest_trial_params(_RecordingTrial("balanced"), max_batch_size=8)
     assert params["wd_over_lr"] <= 1.0
     assert params["weight_decay"] == pytest.approx(params["lr"] * params["wd_over_lr"])
+    ceiling = suggest_trial_params(_RatioAtCeilingTrial("off"), max_batch_size=8)
+    assert ceiling["wd_over_lr"] == pytest.approx(1.0)
+    assert ceiling["weight_decay"] == pytest.approx(ceiling["lr"])
     cfg = build_config(str(tmp_path), "BRCA", task="classification", num_pathways=3, output_suffix="hpo")
     too_large = dict(params)
     too_large["weight_decay"] = params["lr"] * 10
@@ -138,6 +154,17 @@ def test_objective_uses_the_lower_of_two_seeds():
         ]
     )
     assert failed["seed"] == 1
+    tied_with_zero = worse_seed_record(
+        [
+            {"seed": 1, "val_auroc": 0.0},
+            {"seed": 2, "val_auroc": float("nan")},
+        ]
+    )
+    assert tied_with_zero["seed"] == 2
+    assert lower_finite(
+        [{"test_auroc": 0.85}, {"test_auroc": 0.72}, {"test_auroc": float("nan")}],
+        "test_auroc",
+    ) == pytest.approx(0.72)
 
 
 def test_resolve_pos_weight_modes():
@@ -228,14 +255,14 @@ def test_holdout_and_artifact_paths_come_from_arguments(tmp_path):
     assert args.skip_retrain is True
 
 
-def test_create_study_uses_tpe_and_median_pruner(tmp_path):
+def test_create_study_uses_tpe_and_does_not_prune(tmp_path):
     optuna = pytest.importorskip("optuna")
     from training.hparam_search import create_study
 
     study = create_study(tmp_path / "study.db", seed=0, study_name="unit_cls")
     assert study.direction.name == "MAXIMIZE"
     assert type(study.sampler).__name__ == "TPESampler"
-    assert type(study.pruner).__name__ == "MedianPruner"
+    assert type(study.pruner).__name__ == "NopPruner"
 
     def objective(trial):
         params = suggest_trial_params(trial, max_batch_size=8)
@@ -258,6 +285,8 @@ def test_resume_reuses_holdout_and_rejects_a_different_grid(tmp_path):
         "seed": 3,
         "val_size": 0.2,
         "max_batch_size": 8,
+        "objective": "min_val_auroc",
+        "n_objective_seeds": 2,
     }
     (tmp_path / "holdout_split.json").write_text(json.dumps(saved))
     (tmp_path / "study.db").write_bytes(b"existing-study")
@@ -271,6 +300,8 @@ def test_resume_reuses_holdout_and_rejects_a_different_grid(tmp_path):
         seed=3,
         val_size=0.2,
         max_batch_size=8,
+        objective="min_val_auroc",
+        n_objective_seeds=2,
         build_split=_unexpected,
     )
     assert loaded["test_sample_ids"] == saved["test_sample_ids"]
@@ -281,6 +312,8 @@ def test_resume_reuses_holdout_and_rejects_a_different_grid(tmp_path):
             seed=4,
             val_size=0.2,
             max_batch_size=8,
+            objective="min_val_auroc",
+            n_objective_seeds=2,
             build_split=_unexpected,
         )
     with pytest.raises(ValueError, match="max_batch_size"):
@@ -290,6 +323,26 @@ def test_resume_reuses_holdout_and_rejects_a_different_grid(tmp_path):
             seed=3,
             val_size=0.2,
             max_batch_size=16,
+            objective="min_val_auroc",
+            n_objective_seeds=2,
+            build_split=_unexpected,
+        )
+    old_study = tmp_path / "old"
+    old_study.mkdir()
+    old_saved = dict(saved)
+    old_saved.pop("objective")
+    old_saved.pop("n_objective_seeds")
+    (old_study / "holdout_split.json").write_text(json.dumps(old_saved))
+    (old_study / "study.db").write_bytes(b"existing-study")
+    with pytest.raises(ValueError, match="objective"):
+        resolve_holdout_split(
+            old_study,
+            old_study / "study.db",
+            seed=3,
+            val_size=0.2,
+            max_batch_size=8,
+            objective="min_val_auroc",
+            n_objective_seeds=2,
             build_split=_unexpected,
         )
 
@@ -300,6 +353,8 @@ def test_resume_reuses_holdout_and_rejects_a_different_grid(tmp_path):
         seed=1,
         val_size=0.25,
         max_batch_size=4,
+        objective="min_val_auroc",
+        n_objective_seeds=2,
         build_split=lambda: {
             "train_sample_ids": ["a-01"],
             "val_sample_ids": ["b-11"],
@@ -308,4 +363,93 @@ def test_resume_reuses_holdout_and_rejects_a_different_grid(tmp_path):
     )
     assert written["seed"] == 1
     assert written["max_batch_size"] == 4
+    assert written["objective"] == "min_val_auroc"
+    assert written["n_objective_seeds"] == 2
     assert (fresh / "holdout_split.json").is_file()
+
+
+def test_run_search_reports_both_seeds_and_the_lower_test_score(tmp_path, monkeypatch):
+    labels = pd.DataFrame(
+        [
+            {
+                "sample_id": f"TCGA-AA-{index:04d}-01",
+                "patient_id": f"TCGA-AA-{index:04d}",
+                "label": float(index % 2),
+                "sample_type": "Primary Tumor" if index % 2 else "Normal Tissue",
+            }
+            for index in range(20)
+        ]
+    )
+    calls = {"n": 0}
+
+    def fake_train(
+        config,
+        train_list,
+        val_list,
+        labels_df,
+        device,
+        trial=None,
+        verbosity=1,
+        num_workers=0,
+        run_dir=None,
+        test_ids=None,
+    ):
+        calls["n"] += 1
+        if test_ids is None:
+            auroc = 0.91 if calls["n"] == 1 else 0.42
+            return {
+                "val_auroc": auroc,
+                "val_auprc": 0.5,
+                "val_balanced_accuracy": 0.5,
+                "best_epoch": 1,
+            }
+        val_auroc, test_auroc = (0.90, 0.50) if calls["n"] == 3 else (0.40, 0.80)
+        if run_dir is not None:
+            run_dir.mkdir(parents=True, exist_ok=True)
+            (run_dir / "best_model.pt").write_bytes(b"weights")
+        return {
+            "val_auroc": val_auroc,
+            "val_auprc": 0.5,
+            "val_balanced_accuracy": 0.5,
+            "test_auroc": test_auroc,
+            "test_auprc": 0.5,
+            "test_balanced_accuracy": 0.5,
+            "best_epoch": 2,
+        }
+
+    monkeypatch.setattr(
+        "training.hparam_search.load_classification_samples",
+        lambda config: labels,
+    )
+    monkeypatch.setattr(
+        "training.hparam_search.train_classification_holdout",
+        fake_train,
+    )
+    payload = run_search(
+        "PRAD",
+        tmp_path / "search",
+        n_trials=1,
+        max_epochs=1,
+        patience=1,
+        retrain_epochs=1,
+        retrain_patience=1,
+        max_batch_size=4,
+        seed=42,
+        verbosity=0,
+        device="cpu",
+    )
+    assert calls["n"] == 4
+    assert payload["best_value"] == pytest.approx(0.42)
+    assert [row["seed"] for row in payload["seed_runs"]] == [42, 43]
+    assert payload["objective_seeds"] == [42, 43]
+    retrain = payload["retrain"]
+    assert [row["seed"] for row in retrain["seeds"]] == [42, 43]
+    assert retrain["min_val_auroc"] == pytest.approx(0.40)
+    assert retrain["min_test_auroc"] == pytest.approx(0.50)
+    assert retrain["worst_val_seed_test_auroc"] == pytest.approx(0.80)
+    for seed_value in (42, 43):
+        checkpoint = tmp_path / "search" / "retrain" / f"seed_{seed_value}" / "best_model.pt"
+        assert checkpoint.is_file()
+    holdout = json.loads((tmp_path / "search" / "holdout_split.json").read_text())
+    assert holdout["objective"] == "min_val_auroc"
+    assert holdout["n_objective_seeds"] == 2

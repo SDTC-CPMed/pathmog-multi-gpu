@@ -122,7 +122,7 @@ def objective_seeds(base_seed: int, trial_number: int) -> Tuple[int, int]:
 def worse_seed_record(records: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
     """Return the seed record with the lower finite validation AUROC.
 
-    A non-finite score counts as 0, so a failed start cannot win the trial.
+    A non-finite score is worse than every finite score, including 0.
 
     Parameters
     ----------
@@ -140,10 +140,35 @@ def worse_seed_record(records: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
     def _score(record: Dict[str, Any]) -> float:
         value = float(record["val_auroc"])
         if not np.isfinite(value):
-            return 0.0
+            return -np.inf
         return value
 
     return min(records, key=_score)
+
+
+def lower_finite(records: Sequence[Dict[str, Any]], key: str) -> float:
+    """Return the lower finite value of ``key``, or NaN when none are finite.
+
+    Parameters
+    ----------
+    records : sequence of dict
+        Seed records from a retrain.
+    key : str
+        Metric name, for example ``test_auroc``.
+
+    Returns
+    -------
+    float
+        The minimum finite value.
+    """
+    finite = []
+    for record in records:
+        value = float(record[key])
+        if np.isfinite(value):
+            finite.append(value)
+    if not finite:
+        return float("nan")
+    return min(finite)
 
 
 def batch_size_choices(max_batch_size: int) -> List[int]:
@@ -441,10 +466,12 @@ def create_study(
     n_startup_trials: int = DEFAULT_PRUNER_STARTUP_TRIALS,
     n_warmup_steps: int = DEFAULT_PRUNER_WARMUP_STEPS,
 ):
-    """Create or reload a study that maximizes validation AUROC.
+    """Create or reload a study that maximizes the lower validation AUROC.
 
-    The sampler is TPE and the pruner is the median pruner. Storage is the
-    sqlite file at ``study_db``.
+    The sampler is TPE. Both seeds of a setting run to completion, so the
+    study uses a no-op pruner. The startup and warmup arguments are kept
+    for callers and are not applied. Storage is the sqlite file at
+    ``study_db``.
 
     Parameters
     ----------
@@ -468,10 +495,8 @@ def create_study(
     study_path = Path(study_db)
     study_path.parent.mkdir(parents=True, exist_ok=True)
     sampler = optuna.samplers.TPESampler(seed=int(seed))
-    pruner = optuna.pruners.MedianPruner(
-        n_startup_trials=int(n_startup_trials),
-        n_warmup_steps=int(n_warmup_steps),
-    )
+    del n_startup_trials, n_warmup_steps
+    pruner = optuna.pruners.NopPruner()
     return optuna.create_study(
         study_name=study_name,
         storage=_sqlite_url(study_path),
@@ -788,6 +813,8 @@ def _holdout_mismatches(
     seed: int,
     val_size: float,
     max_batch_size: int,
+    objective: str,
+    n_objective_seeds: int,
 ) -> List[str]:
     problems = []
     if int(saved.get("seed", -1)) != int(seed):
@@ -798,6 +825,13 @@ def _holdout_mismatches(
     if int(saved.get("max_batch_size", -1)) != int(max_batch_size):
         problems.append(
             f"max_batch_size saved={saved.get('max_batch_size')} requested={max_batch_size}"
+        )
+    if saved.get("objective") != objective:
+        problems.append(f"objective saved={saved.get('objective')} requested={objective}")
+    saved_seeds = saved.get("n_objective_seeds")
+    if saved_seeds is None or int(saved_seeds) != int(n_objective_seeds):
+        problems.append(
+            f"n_objective_seeds saved={saved_seeds} requested={n_objective_seeds}"
         )
     for key in ("train_sample_ids", "val_sample_ids", "test_sample_ids"):
         if not saved.get(key):
@@ -812,13 +846,17 @@ def resolve_holdout_split(
     seed: int,
     val_size: float,
     max_batch_size: int,
+    objective: str,
+    n_objective_seeds: int,
     build_split,
 ) -> Dict[str, Any]:
     """Reuse ``holdout_split.json`` when a study exists, or write a new one.
 
-    A different seed, validation fraction, or batch-size cap mixes Optuna
-    trials that were scored on different splits or search grids. That case
-    raises before ``create_study(..., load_if_exists=True)`` reloads them.
+    A different seed, validation fraction, batch-size cap, objective, or
+    seed count mixes Optuna trials that were scored on a different search.
+    That case raises before ``create_study(..., load_if_exists=True)``
+    reloads them. A study saved before the two-seed objective has no
+    ``objective`` field and is rejected.
     """
     holdout_path = Path(output_dir) / "holdout_split.json"
     study_file = Path(study_path)
@@ -831,7 +869,14 @@ def resolve_holdout_split(
                 "with scores from an unknown split."
             )
         saved = json.loads(holdout_path.read_text())
-        problems = _holdout_mismatches(saved, seed, val_size, max_batch_size)
+        problems = _holdout_mismatches(
+            saved,
+            seed,
+            val_size,
+            max_batch_size,
+            objective,
+            n_objective_seeds,
+        )
         if problems:
             raise ValueError(
                 "Refusing to resume the Optuna study because the holdout or "
@@ -843,6 +888,8 @@ def resolve_holdout_split(
     payload["seed"] = int(seed)
     payload["val_size"] = float(val_size)
     payload["max_batch_size"] = int(max_batch_size)
+    payload["objective"] = str(objective)
+    payload["n_objective_seeds"] = int(n_objective_seeds)
     _write_json(holdout_path, payload)
     return payload
 
@@ -905,7 +952,7 @@ def run_search(
     verbosity: int = 1,
     cls_dirname: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Run TPE search on validation AUROC and optionally retrain the best trial.
+    """Run TPE search on the lower of two validation AUROCs and retrain both seeds.
 
     Parameters
     ----------
@@ -916,8 +963,8 @@ def run_search(
         default sqlite and JSON paths.
     study_db, best_params : str, optional
         CLI overrides for the sqlite study and the JSON summary.
-    n_trials : int, default=20
-        Number of Optuna trials.
+    n_trials : int, default=12
+        Number of Optuna settings. Each setting is trained from two seeds.
     max_epochs : int, default=15
         Epoch budget of each short trial.
     patience : int, default=5
@@ -952,7 +999,7 @@ def run_search(
     -------
     dict
         Payload written to ``best_params.json``. ``objective`` is
-        ``val_auroc``.
+        ``min_val_auroc``.
     """
     if n_trials < 1:
         raise ValueError(f"n_trials must be >= 1, got {n_trials}")
@@ -1014,6 +1061,8 @@ def run_search(
         seed=seed,
         val_size=val_size,
         max_batch_size=max_batch_size,
+        objective=OBJECTIVE_NAME,
+        n_objective_seeds=N_OBJECTIVE_SEEDS,
         build_split=_build_split,
     )
     train_list = [str(sample_id) for sample_id in holdout_payload["train_sample_ids"]]
@@ -1039,8 +1088,9 @@ def run_search(
     )
     log(
         verbosity,
-        f"Trials: {n_trials} x up to {max_epochs} epochs (patience {patience}), "
-        f"then retrain {retrain_epochs} epochs",
+        f"Trials: {n_trials} settings x {N_OBJECTIVE_SEEDS} seeds x up to "
+        f"{max_epochs} epochs (patience {patience}), then retrain both seeds "
+        f"for {retrain_epochs} epochs",
         min_level=0,
     )
     log(verbosity, f"Study: {study_path}", min_level=0)
@@ -1252,10 +1302,12 @@ def run_search(
             min_level=0,
         )
     worse_retrain = worse_seed_record(retrain_runs)
+    min_test_auroc = lower_finite(retrain_runs, "test_auroc")
     payload["retrain"] = {
         "seeds": retrain_runs,
         "min_val_auroc": worse_retrain["val_auroc"],
-        "min_test_auroc": worse_retrain["test_auroc"],
+        "min_test_auroc": min_test_auroc,
+        "worst_val_seed_test_auroc": worse_retrain["test_auroc"],
         "epochs": int(retrain_epochs),
         "patience": int(retrain_patience),
         "selection_holdout_note": (
@@ -1266,14 +1318,16 @@ def run_search(
         "test_note": (
             "test_auroc is a donor-grouped split excluded from hyperparameter "
             "selection. Early stopping still used the selection holdout. "
-            "min_test_auroc is the test score of the seed with the lower validation AUROC."
+            "min_test_auroc is the lower finite test AUROC across seeds. "
+            "worst_val_seed_test_auroc is the test score of the seed with the "
+            "lower validation AUROC."
         ),
     }
     _write_json(params_path, payload)
     log(
         verbosity,
-        f"Retrain min {OBJECTIVE_NAME}={float(worse_retrain['val_auroc']):.4f} "
-        f"test AUROC={float(worse_retrain['test_auroc']):.4f}",
+        f"Retrain {OBJECTIVE_NAME}={float(worse_retrain['val_auroc']):.4f} "
+        f"min test AUROC={float(min_test_auroc):.4f}",
         min_level=0,
     )
     return payload
