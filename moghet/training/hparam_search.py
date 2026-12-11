@@ -5,24 +5,27 @@ Cox survival stays the default trainer. This module is optional: nothing
 under ``training.train`` or ``training.train_multi_gpu`` imports it, and
 Optuna is imported only when a search actually starts.
 
-The objective is validation AUROC on one donor-grouped selection holdout.
-AUPRC and balanced accuracy are recorded and are not the objective. GNN
-widths stay at the survival-backbone defaults. The search covers learning
-rate, weight decay, dropout, a positive-class weight, and batch size.
+The objective is the lower validation AUROC of two seeds on one
+donor-grouped selection holdout. A setting that scores well from only one
+random start therefore loses. AUPRC and balanced accuracy are recorded and
+are not the objective. GNN widths stay at the survival-backbone defaults.
+The search covers learning rate, weight decay, dropout, a positive-class
+weight, and batch size. Weight decay is sampled as a fraction of the
+learning rate and is never larger than that rate.
 
-Short trials use ``--max-epochs`` with early stopping on validation AUROC
-and Optuna's median pruner. One full retrain then uses the best parameters
-for ``--retrain-epochs`` (the same 200-epoch budget as ``training.train``).
-That retrain still early-stops on the selection holdout. A separate
-donor-grouped test split, never used to choose hyperparameters, is scored
-afterwards and stored as ``test_auroc``.
+Each setting is trained twice for ``--max-epochs`` with early stopping on
+validation AUROC. The default is 12 settings, which is about the same
+training as 20 single-seed trials. The retrain repeats both seeds of the
+winning setting for ``--retrain-epochs``. A separate donor-grouped test
+split, never used to choose hyperparameters, is scored for each seed and
+stored as ``test_auroc``.
 
 Run from the ``moghet/`` directory, after
 ``python -m data_processing.prepare_classification --dataset BRCA``::
 
     python -m training.hparam_search --dataset BRCA \\
         --output-dir /path/to/brca_cls_hpo \\
-        --n-trials 20 --max-epochs 15 --retrain-epochs 200
+        --n-trials 12 --max-epochs 15 --retrain-epochs 200
 
 ``study.db`` and ``best_params.json`` are written under ``--output-dir``,
 or at ``--study-db`` and ``--best-params`` when those paths are set.
@@ -73,7 +76,8 @@ FROZEN_GNN_WIDTHS = {
 # Short trials, then a full retrain. Retrain epochs and patience match
 # training.train's defaults (200 and 20). The plan leaves the integers to
 # these CLI flags rather than hardcoding a cluster job.
-DEFAULT_N_TRIALS = 20
+DEFAULT_N_TRIALS = 12
+N_OBJECTIVE_SEEDS = 2
 DEFAULT_MAX_EPOCHS = 15
 DEFAULT_TRIAL_PATIENCE = 5
 DEFAULT_RETRAIN_EPOCHS = 200
@@ -89,7 +93,57 @@ _DATASETS = (
     "BRCA", "LUAD", "COAD", "GBM", "KIRC", "LIHC", "LUNG", "OV", "SKCM",
     "LUSC", "STAD", "UCEC", "HNSC", "PAAD", "LGG", "PRAD",
 )
-OBJECTIVE_NAME = "val_auroc"
+OBJECTIVE_NAME = "min_val_auroc"
+
+
+def objective_seeds(base_seed: int, trial_number: int) -> Tuple[int, int]:
+    """Return the two training seeds for one Optuna setting.
+
+    The pair is ``base + 2 * trial`` and the next integer. The retrain of
+    the winning trial uses this same pair, so the reported score is not
+    tied to a start the retrain never repeats.
+
+    Parameters
+    ----------
+    base_seed : int
+        Study seed from the CLI.
+    trial_number : int
+        Optuna trial number, starting at 0.
+
+    Returns
+    -------
+    tuple of int
+        Two distinct seeds.
+    """
+    first = int(base_seed) + N_OBJECTIVE_SEEDS * int(trial_number)
+    return first, first + 1
+
+
+def worse_seed_record(records: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
+    """Return the seed record with the lower finite validation AUROC.
+
+    A non-finite score counts as 0, so a failed start cannot win the trial.
+
+    Parameters
+    ----------
+    records : sequence of dict
+        Each record has ``val_auroc``.
+
+    Returns
+    -------
+    dict
+        One of ``records``.
+    """
+    if not records:
+        raise ValueError("worse_seed_record requires at least one seed record")
+
+    def _score(record: Dict[str, Any]) -> float:
+        value = float(record["val_auroc"])
+        if not np.isfinite(value):
+            return 0.0
+        return value
+
+    return min(records, key=_score)
 
 
 def batch_size_choices(max_batch_size: int) -> List[int]:
@@ -129,8 +183,9 @@ def suggest_trial_params(trial: Any, max_batch_size: int) -> Dict[str, Any]:
     Returns
     -------
     dict
-        ``lr``, ``weight_decay``, ``dropout``, ``batch_size``,
+        ``lr``, ``wd_over_lr``, ``weight_decay``, ``dropout``, ``batch_size``,
         ``pos_weight_mode``, and ``pos_weight_scale``.
+        ``weight_decay`` is ``lr * wd_over_lr`` and is at most ``lr``.
         ``pos_weight_scale`` is sampled only when the mode is ``scaled``.
         Otherwise it is 1 and is not an Optuna dimension.
     """
@@ -139,9 +194,12 @@ def suggest_trial_params(trial: Any, max_batch_size: int) -> Dict[str, Any]:
         scale = trial.suggest_float("pos_weight_scale", 0.25, 4.0, log=True)
     else:
         scale = 1.0
+    learning_rate = float(trial.suggest_float("lr", 1e-5, 1e-3, log=True))
+    wd_over_lr = float(trial.suggest_float("wd_over_lr", 1e-3, 1.0, log=True))
     return {
-        "lr": trial.suggest_float("lr", 1e-5, 1e-3, log=True),
-        "weight_decay": trial.suggest_float("weight_decay", 1e-6, 1e-2, log=True),
+        "lr": learning_rate,
+        "wd_over_lr": wd_over_lr,
+        "weight_decay": min(learning_rate * wd_over_lr, learning_rate),
         "dropout": trial.suggest_float("dropout", 0.1, 0.5),
         "batch_size": trial.suggest_categorical(
             "batch_size", batch_size_choices(max_batch_size)
@@ -235,6 +293,11 @@ def apply_trial_params(
     learning_rate = float(params["lr"])
     if not np.isfinite(learning_rate) or learning_rate <= 0:
         raise ValueError(f"lr must be positive and finite, got {learning_rate}")
+    if weight_decay > learning_rate:
+        raise ValueError(
+            "weight_decay must be <= lr so a bad random start can still move, "
+            f"got weight_decay={weight_decay} lr={learning_rate}"
+        )
     resolved_weight = float(pos_weight)
     if not np.isfinite(resolved_weight) or resolved_weight <= 0:
         raise ValueError(f"pos_weight must be positive and finite, got {pos_weight}")
@@ -1014,30 +1077,54 @@ def run_search(
         trial_config = apply_trial_params(config, resolved, pos_weight)
         trial_config["epochs"] = int(max_epochs)
         trial_config["early_stopping"] = {"patience": int(patience), "min_delta": 0.001}
-        set_seed(seed + int(trial.number))
+        seeds = objective_seeds(seed, int(trial.number))
         log(
             verbosity,
             f"Trial {trial.number}: lr={resolved['lr']:.3e} "
             f"wd={resolved['weight_decay']:.3e} dropout={resolved['dropout']:.3f} "
             f"batch={resolved['batch_size']} pos_weight={resolved['pos_weight']:.4f} "
-            f"({resolved['pos_weight_mode']})",
+            f"({resolved['pos_weight_mode']}) seeds={seeds[0]},{seeds[1]}",
             min_level=0,
         )
-        metrics = train_classification_holdout(
-            trial_config,
-            train_list,
-            val_list,
-            labels_df,
-            torch_device,
-            trial=trial,
-            verbosity=verbosity,
-            num_workers=num_workers,
-            run_dir=None,
-        )
-        trial.set_user_attr("val_auprc", metrics["val_auprc"])
-        trial.set_user_attr("val_balanced_accuracy", metrics["val_balanced_accuracy"])
-        trial.set_user_attr("best_epoch", metrics["best_epoch"])
-        auroc = float(metrics["val_auroc"])
+        # Both seeds run to completion. Passing the Optuna trial in would
+        # report the same epoch steps twice and let the pruner stop after
+        # the first, luckier start.
+        seed_runs: List[Dict[str, Any]] = []
+        for seed_value in seeds:
+            set_seed(seed_value)
+            log(verbosity, f"Trial {trial.number} seed {seed_value}", min_level=0)
+            metrics = train_classification_holdout(
+                trial_config,
+                train_list,
+                val_list,
+                labels_df,
+                torch_device,
+                trial=None,
+                verbosity=verbosity,
+                num_workers=num_workers,
+                run_dir=None,
+            )
+            seed_runs.append(
+                {
+                    "seed": int(seed_value),
+                    "val_auroc": float(metrics["val_auroc"]),
+                    "val_auprc": metrics["val_auprc"],
+                    "val_balanced_accuracy": metrics["val_balanced_accuracy"],
+                    "best_epoch": metrics["best_epoch"],
+                }
+            )
+            log(
+                verbosity,
+                f"Trial {trial.number} seed {seed_value} "
+                f"val_auroc={float(metrics['val_auroc']):.4f}",
+                min_level=0,
+            )
+        trial.set_user_attr("seed_runs", seed_runs)
+        worse = worse_seed_record(seed_runs)
+        trial.set_user_attr("val_auprc", worse["val_auprc"])
+        trial.set_user_attr("val_balanced_accuracy", worse["val_balanced_accuracy"])
+        trial.set_user_attr("best_epoch", worse["best_epoch"])
+        auroc = float(worse["val_auroc"])
         if not np.isfinite(auroc):
             trial.set_user_attr("val_auroc_non_finite", True)
             return 0.0
@@ -1082,6 +1169,8 @@ def run_search(
         "frozen_widths": dict(FROZEN_GNN_WIDTHS),
         "val_auprc": best.user_attrs.get("val_auprc"),
         "val_balanced_accuracy": best.user_attrs.get("val_balanced_accuracy"),
+        "seed_runs": best.user_attrs.get("seed_runs"),
+        "objective_seeds": list(objective_seeds(seed, int(best.number))),
         "n_trials_completed": len(completed),
         "n_trials": int(n_trials),
         "max_epochs": int(max_epochs),
@@ -1123,48 +1212,68 @@ def run_search(
     log(
         verbosity,
         f"Retraining best params for up to {retrain_epochs} epochs "
-        f"(patience {retrain_patience})",
+        f"(patience {retrain_patience}) from both objective seeds",
         min_level=0,
     )
-    set_seed(seed)
-    retrain_dir = output_dir / "retrain"
-    retrain_metrics = train_classification_holdout(
-        retrain_config,
-        train_list,
-        val_list,
-        labels_df,
-        torch_device,
-        trial=None,
-        verbosity=verbosity,
-        num_workers=num_workers,
-        run_dir=retrain_dir,
-        test_ids=test_list,
-    )
+    retrain_runs: List[Dict[str, Any]] = []
+    for seed_value in objective_seeds(seed, int(best.number)):
+        log(verbosity, f"Retraining seed {seed_value}", min_level=0)
+        set_seed(seed_value)
+        retrain_dir = output_dir / "retrain" / f"seed_{seed_value}"
+        retrain_metrics = train_classification_holdout(
+            retrain_config,
+            train_list,
+            val_list,
+            labels_df,
+            torch_device,
+            trial=None,
+            verbosity=verbosity,
+            num_workers=num_workers,
+            run_dir=retrain_dir,
+            test_ids=test_list,
+        )
+        retrain_runs.append(
+            {
+                "seed": int(seed_value),
+                "val_auroc": retrain_metrics["val_auroc"],
+                "val_auprc": retrain_metrics["val_auprc"],
+                "val_balanced_accuracy": retrain_metrics["val_balanced_accuracy"],
+                "test_auroc": retrain_metrics["test_auroc"],
+                "test_auprc": retrain_metrics["test_auprc"],
+                "test_balanced_accuracy": retrain_metrics["test_balanced_accuracy"],
+                "best_epoch": retrain_metrics["best_epoch"],
+                "checkpoint": str(retrain_dir / "best_model.pt"),
+            }
+        )
+        log(
+            verbosity,
+            f"Retrain seed {seed_value} val AUROC={retrain_metrics['val_auroc']:.4f} "
+            f"test AUROC={retrain_metrics['test_auroc']:.4f}",
+            min_level=0,
+        )
+    worse_retrain = worse_seed_record(retrain_runs)
     payload["retrain"] = {
-        "val_auroc": retrain_metrics["val_auroc"],
-        "val_auprc": retrain_metrics["val_auprc"],
-        "val_balanced_accuracy": retrain_metrics["val_balanced_accuracy"],
-        "test_auroc": retrain_metrics["test_auroc"],
-        "test_auprc": retrain_metrics["test_auprc"],
-        "test_balanced_accuracy": retrain_metrics["test_balanced_accuracy"],
-        "best_epoch": retrain_metrics["best_epoch"],
+        "seeds": retrain_runs,
+        "min_val_auroc": worse_retrain["val_auroc"],
+        "min_test_auroc": worse_retrain["test_auroc"],
         "epochs": int(retrain_epochs),
         "patience": int(retrain_patience),
-        "checkpoint": str(retrain_dir / "best_model.pt"),
         "selection_holdout_note": (
             "val_auroc is optimistic validation on the same donor holdout used "
-            "to choose hyperparameters. It is not an unbiased test metric."
+            "to choose hyperparameters. It is not an unbiased test metric. "
+            "min_val_auroc is the lower of the two seeds."
         ),
         "test_note": (
             "test_auroc is a donor-grouped split excluded from hyperparameter "
-            "selection. Early stopping still used the selection holdout."
+            "selection. Early stopping still used the selection holdout. "
+            "min_test_auroc is the test score of the seed with the lower validation AUROC."
         ),
     }
     _write_json(params_path, payload)
     log(
         verbosity,
-        f"Retrain selection {OBJECTIVE_NAME}={retrain_metrics['val_auroc']:.4f} "
-        f"(optimistic) test AUROC={retrain_metrics['test_auroc']:.4f}",
+        f"Retrain min {OBJECTIVE_NAME}={float(worse_retrain['val_auroc']):.4f} "
+        f"test AUROC={float(worse_retrain['test_auroc']):.4f}",
         min_level=0,
     )
     return payload
@@ -1180,8 +1289,9 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     """
     parser = argparse.ArgumentParser(
         description=(
-            "Optuna TPE search for classification. Objective is validation "
-            "AUROC on one donor-grouped holdout. GNN widths stay frozen."
+            "Optuna TPE search for classification. Objective is the lower "
+            "validation AUROC of two seeds. Weight decay stays at or below "
+            "the learning rate. GNN widths stay frozen."
         )
     )
     parser.add_argument(
@@ -1222,7 +1332,15 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         default=None,
         help="JSON summary path. Default: <output-dir>/best_params.json",
     )
-    parser.add_argument("--n-trials", type=int, default=DEFAULT_N_TRIALS, help="Optuna trials (default 20)")
+    parser.add_argument(
+        "--n-trials",
+        type=int,
+        default=DEFAULT_N_TRIALS,
+        help=(
+            "Optuna settings (default 12). Each setting is trained from two "
+            "seeds, and the lower validation AUROC is the objective."
+        ),
+    )
     parser.add_argument(
         "--max-epochs",
         type=int,

@@ -27,11 +27,13 @@ from training.hparam_search import (  # noqa: E402
     apply_trial_params,
     batch_size_choices,
     make_patient_grouped_holdout,
+    objective_seeds,
     parse_args,
     resolve_artifact_paths,
     resolve_holdout_split,
     resolve_pos_weight,
     suggest_trial_params,
+    worse_seed_record,
 )
 
 
@@ -75,10 +77,10 @@ def test_survival_modules_do_not_import_optuna():
 
 
 def test_search_space_freezes_gnn_widths_and_targets_auroc():
-    assert OBJECTIVE_NAME == "val_auroc"
+    assert OBJECTIVE_NAME == "min_val_auroc"
     assert FROZEN_GNN_WIDTHS["gnn_hidden_channels"] == 64
     assert FROZEN_GNN_WIDTHS["pathway_out_channels"] == 128
-    assert DEFAULT_N_TRIALS == 20
+    assert DEFAULT_N_TRIALS == 12
     assert DEFAULT_MAX_EPOCHS == 15
     assert DEFAULT_RETRAIN_EPOCHS == 200
     assert DEFAULT_RETRAIN_PATIENCE == 20
@@ -92,18 +94,50 @@ def test_search_space_freezes_gnn_widths_and_targets_auroc():
     assert off_params["pos_weight_mode"] == "off"
     assert set(params) == {
         "lr",
+        "wd_over_lr",
         "weight_decay",
         "dropout",
         "batch_size",
         "pos_weight_mode",
         "pos_weight_scale",
     }
+    assert params["weight_decay"] <= params["lr"]
     for frozen in FROZEN_GNN_WIDTHS:
         assert frozen not in trial.names
     assert params["batch_size"] in batch_size_choices(16)
     assert params["batch_size"] <= 16
     assert batch_size_choices(16) == [4, 8, 16]
     assert 32 not in batch_size_choices(16)
+
+
+def test_weight_decay_stays_at_or_below_the_learning_rate(tmp_path):
+    params = suggest_trial_params(_RecordingTrial("balanced"), max_batch_size=8)
+    assert params["wd_over_lr"] <= 1.0
+    assert params["weight_decay"] == pytest.approx(params["lr"] * params["wd_over_lr"])
+    cfg = build_config(str(tmp_path), "BRCA", task="classification", num_pathways=3, output_suffix="hpo")
+    too_large = dict(params)
+    too_large["weight_decay"] = params["lr"] * 10
+    with pytest.raises(ValueError, match="weight_decay must be <= lr"):
+        apply_trial_params(cfg, too_large, pos_weight=1.0)
+
+
+def test_objective_uses_the_lower_of_two_seeds():
+    assert objective_seeds(42, 0) == (42, 43)
+    assert objective_seeds(42, 18) == (78, 79)
+    worse = worse_seed_record(
+        [
+            {"seed": 78, "val_auroc": 0.67},
+            {"seed": 79, "val_auroc": 0.41},
+        ]
+    )
+    assert worse["seed"] == 79
+    failed = worse_seed_record(
+        [
+            {"seed": 1, "val_auroc": float("nan")},
+            {"seed": 2, "val_auroc": 0.55},
+        ]
+    )
+    assert failed["seed"] == 1
 
 
 def test_resolve_pos_weight_modes():
