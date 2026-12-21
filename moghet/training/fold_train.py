@@ -31,6 +31,10 @@ if _PROJECT_ROOT not in sys.path:
     sys.path.insert(0, _PROJECT_ROOT)
 
 from core.data_loader import ClassificationDataset, HierarchicalDataset, hierarchical_collate_fn
+from core.survival_endpoint import (
+    require_survival_endpoint_columns,
+    resolve_survival_endpoint,
+)
 from models import HierarchicalGNNModel
 from training.engine import evaluate, train_one_epoch
 from training.loss import bce_pos_weight_from_labels
@@ -233,6 +237,7 @@ def build_config(
     amp: str = "off",
     pos_weight: Optional[float] = None,
     cls_dirname: Optional[str] = None,
+    endpoint: str = "OS",
 ) -> Dict[str, Any]:
     """
     Build the training config dict shared by trainers.
@@ -259,11 +264,18 @@ def build_config(
         default ``<DATASET>_cls`` and ``output_suffix`` is ``model`` or
         ``multi_gpu``, results are written to ``results/<cls_dirname>`` so
         they do not overwrite a ``<DATASET>_cls`` run.
+    endpoint : str, default="OS"
+        Survival label. ``OS`` reads ``OS`` and ``OS.time``. ``PFI`` reads
+        ``PFI`` and ``PFI.time``. Unknown names are rejected. Classification
+        ignores the endpoint and keeps its current output directory names.
+        A survival endpoint other than ``OS`` is appended to the results
+        suffix so a PFI run cannot overwrite an OS run.
     """
     if task not in _TASKS:
         raise ValueError(
             f"Unknown task {task!r}. Expected one of: {', '.join(_TASKS)}."
         )
+    resolved_endpoint = resolve_survival_endpoint(endpoint)
     amp = (amp or "off").lower()
     if amp not in {"off", "bf16", "fp16"}:
         raise ValueError(f"amp must be off|bf16|fp16, got {amp!r}")
@@ -294,12 +306,15 @@ def build_config(
             suffix = dataset_dir.lower()
         else:
             suffix = f"{suffix}_cls"
+    elif resolved_endpoint != "OS":
+        suffix = f"{suffix}_{resolved_endpoint.lower()}"
     if smoke_test:
         suffix = f"{suffix}_smoke"
 
     config: Dict[str, Any] = {
         "dataset": dataset_name,
         "task": task,
+        "endpoint": resolved_endpoint if task == "survival" else None,
         "loss": "cox" if task == "survival" else "bce_with_logits",
         "data_path": osp.join(processed_data_dir, "hierarchical_patient_data"),
         "id_mappings_path": osp.join(processed_data_dir, "id_mappings.json"),
@@ -350,6 +365,11 @@ def load_aligned_patient_ids(config: Dict[str, Any]) -> Tuple[np.ndarray, pd.Dat
     """
     survival_df = pd.read_csv(config["survival_data_path"], index_col=0)
     clinical_df = pd.read_csv(config["clinical_data_path"], index_col=0)
+    require_survival_endpoint_columns(
+        survival_df.columns,
+        config.get("endpoint", "OS"),
+        source=config["survival_data_path"],
+    )
 
     common_patients = sorted(list(set(survival_df.index) & set(clinical_df.index)))
     data_files_path = config["data_path"]
@@ -536,6 +556,12 @@ def train_one_fold(
 
     survival_df = pd.read_csv(config["survival_data_path"], index_col=0)
     clinical_df = pd.read_csv(config["clinical_data_path"], index_col=0)
+    endpoint = config.get("endpoint", "OS")
+    require_survival_endpoint_columns(
+        survival_df.columns,
+        endpoint,
+        source=config["survival_data_path"],
+    )
 
     train_patient_ids = np.array(list(train_patient_ids))
     val_patient_ids = np.array(list(val_patient_ids))
@@ -596,13 +622,25 @@ def train_one_fold(
         sys.stdout = open(os.devnull, "w")
     try:
         train_dataset = HierarchicalDataset(
-            config["data_path"], train_patient_ids, survival_df, train_features_dict
+            config["data_path"],
+            train_patient_ids,
+            survival_df,
+            train_features_dict,
+            endpoint=endpoint,
         )
         val_dataset = HierarchicalDataset(
-            config["data_path"], val_patient_ids, survival_df, val_features_dict
+            config["data_path"],
+            val_patient_ids,
+            survival_df,
+            val_features_dict,
+            endpoint=endpoint,
         )
         test_dataset = HierarchicalDataset(
-            config["data_path"], test_patient_ids, survival_df, test_features_dict
+            config["data_path"],
+            test_patient_ids,
+            survival_df,
+            test_features_dict,
+            endpoint=endpoint,
         )
     finally:
         if verbosity < 2:

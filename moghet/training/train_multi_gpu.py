@@ -222,6 +222,15 @@ def parse_args() -> argparse.Namespace:
         help="survival (Cox, default) or classification (BCE tumor vs normal)",
     )
     parser.add_argument(
+        "--endpoint",
+        type=str,
+        default="OS",
+        help=(
+            "Survival endpoint (default OS). OS reads OS and OS.time. "
+            "PFI reads PFI and PFI.time. Ignored for classification."
+        ),
+    )
+    parser.add_argument(
         "--cls-dirname",
         type=str,
         default=None,
@@ -297,6 +306,8 @@ def main() -> None:
     log(verbosity, "=" * 70, min_level=0)
     log(verbosity, f"Dataset: {args.dataset}", min_level=0)
     log(verbosity, f"Task: {args.task}", min_level=0)
+    if args.task == "survival":
+        log(verbosity, f"Endpoint: {args.endpoint}", min_level=0)
     log(verbosity, f"Folds: {2 if args.smoke_test else args.n_folds}", min_level=0)
     log(verbosity, f"Max concurrent GPUs: {args.num_gpus}", min_level=0)
     log(verbosity, f"Visible CUDA devices: {_available_cuda_count()}", min_level=0)
@@ -329,6 +340,7 @@ def main() -> None:
         amp=args.amp,
         pos_weight=args.pos_weight,
         cls_dirname=args.cls_dirname,
+        endpoint=args.endpoint,
     )
     os.makedirs(config["output_dir"], exist_ok=True)
     log(verbosity, f"Data path: {config['data_path']}", min_level=0)

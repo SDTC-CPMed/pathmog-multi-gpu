@@ -482,10 +482,13 @@ class DataPreparation:
         -------
         pd.DataFrame or None
             ``OS`` and ``OS.time`` indexed by standardized patient id, or
-            ``None`` when the OS columns are absent. Rows with a missing
-            patient id, ``OS`` outside ``{0, 1}``, or ``OS.time <= 0`` are
-            removed before deduplication. ``OS`` is an integer so a NaN
-            earlier in the column does not leave ``0.0`` / ``1.0``.
+            ``None`` when the OS columns are absent. When the source table
+            also has ``PFI`` and ``PFI.time``, those columns are kept on the
+            same patients so one processed file can serve both endpoints.
+            Rows with a missing patient id, ``OS`` outside ``{0, 1}``, or
+            ``OS.time <= 0`` are removed before deduplication. ``OS`` is an
+            integer so a NaN earlier in the column does not leave
+            ``0.0`` / ``1.0``.
 
         Raises
         ------
@@ -509,12 +512,18 @@ class DataPreparation:
         if not {"OS", "OS.time"}.issubset(indexed.columns):
             return None
 
-        valid = indexed.loc[:, ["OS", "OS.time"]].copy()
+        keep_columns = ["OS", "OS.time"]
+        if {"PFI", "PFI.time"}.issubset(indexed.columns):
+            keep_columns.extend(["PFI", "PFI.time"])
+        valid = indexed.loc[:, keep_columns].copy()
         valid["OS"] = pd.to_numeric(valid["OS"], errors="coerce")
         valid["OS.time"] = pd.to_numeric(valid["OS.time"], errors="coerce")
         valid = valid.dropna(subset=["OS", "OS.time"])
         valid = valid.loc[valid["OS"].isin([0, 1]) & (valid["OS.time"] > 0)]
         valid["OS"] = valid["OS"].astype(int)
+        if "PFI" in valid.columns:
+            valid["PFI"] = pd.to_numeric(valid["PFI"], errors="coerce")
+            valid["PFI.time"] = pd.to_numeric(valid["PFI.time"], errors="coerce")
         valid.index = [self._standardize_patient_id(pid) for pid in valid.index]
         valid = valid[~valid.index.duplicated(keep="first")]
         return valid
