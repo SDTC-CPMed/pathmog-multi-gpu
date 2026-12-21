@@ -131,6 +131,37 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 
+def standardize_patient_id(patient_id) -> str:
+    """Return the 12-character TCGA patient id when the barcode is longer.
+
+    Whitespace is stripped first. Blank or missing ids become ``""``.
+    """
+    if patient_id is None:
+        return ""
+    try:
+        if pd.isna(patient_id):
+            return ""
+    except (TypeError, ValueError):
+        pass
+    if not isinstance(patient_id, str):
+        patient_id = str(patient_id)
+    patient_id = patient_id.strip()
+    if not patient_id:
+        return ""
+    if "." in patient_id:
+        patient_id = patient_id.split(".")[0]
+    if not patient_id.startswith("TCGA-"):
+        if patient_id.startswith("TCGA_"):
+            patient_id = "TCGA-" + patient_id[5:]
+        elif not patient_id.startswith("TCGA"):
+            patient_id = "TCGA-" + patient_id
+    if patient_id.startswith("TCGA-"):
+        parts = patient_id.split("-")
+        if len(parts) >= 3:
+            return "-".join(parts[:3])
+    return patient_id
+
+
 def _write_real_csv(path: Path, frame: pd.DataFrame) -> None:
     """Write ``frame`` to ``path`` as a regular file.
 
@@ -445,25 +476,8 @@ class DataPreparation:
         """标准化TCGA患者ID格式，确保为TCGA-XX-XXXX格式"""
         if not isinstance(patient_id, str):
             return patient_id
-            
-        # 移除可能的版本号后缀
-        if '.' in patient_id:
-            patient_id = patient_id.split('.')[0]
-        
-        # 确保ID以TCGA-开头
-        if not patient_id.startswith('TCGA-'):
-            if patient_id.startswith('TCGA_'):
-                patient_id = 'TCGA-' + patient_id[5:]
-            elif not patient_id.startswith('TCGA'):
-                patient_id = 'TCGA-' + patient_id
-        
-        # 提取TCGA-XX-XXXX部分 (前三段)
-        if patient_id.startswith('TCGA-'):
-            parts = patient_id.split('-')
-            if len(parts) >= 3:
-                return '-'.join(parts[:3])
-        
-        return patient_id
+        standardized = standardize_patient_id(patient_id)
+        return standardized if standardized else patient_id.strip()
 
     def _parse_independent_survival(self, surv_df: pd.DataFrame):
         """Filter invalid OS rows, then keep the first row per patient.
@@ -482,7 +496,13 @@ class DataPreparation:
         -------
         pd.DataFrame or None
             ``OS`` and ``OS.time`` indexed by standardized patient id, or
-            ``None`` when the OS columns are absent. Rows with a missing
+            ``None`` when the OS columns are absent. When the source table
+            also has ``PFI`` and ``PFI.time``, those columns are kept on the
+            same patients so one processed file can serve both endpoints.
+            Invalid ``PFI`` / ``PFI.time`` pairs are stored as ``NaN`` and
+            do not drop a patient who still has valid OS. When several
+            sample rows share a patient id, a row with valid PFI is kept
+            ahead of a row whose PFI is missing. Rows with a missing
             patient id, ``OS`` outside ``{0, 1}``, or ``OS.time <= 0`` are
             removed before deduplication. ``OS`` is an integer so a NaN
             earlier in the column does not leave ``0.0`` / ``1.0``.
@@ -509,13 +529,38 @@ class DataPreparation:
         if not {"OS", "OS.time"}.issubset(indexed.columns):
             return None
 
-        valid = indexed.loc[:, ["OS", "OS.time"]].copy()
+        keep_columns = ["OS", "OS.time"]
+        if {"PFI", "PFI.time"}.issubset(indexed.columns):
+            keep_columns.extend(["PFI", "PFI.time"])
+        valid = indexed.loc[:, keep_columns].copy()
         valid["OS"] = pd.to_numeric(valid["OS"], errors="coerce")
         valid["OS.time"] = pd.to_numeric(valid["OS.time"], errors="coerce")
         valid = valid.dropna(subset=["OS", "OS.time"])
         valid = valid.loc[valid["OS"].isin([0, 1]) & (valid["OS.time"] > 0)]
         valid["OS"] = valid["OS"].astype(int)
+        if "PFI" in valid.columns:
+            valid["PFI"] = pd.to_numeric(valid["PFI"], errors="coerce")
+            valid["PFI.time"] = pd.to_numeric(valid["PFI.time"], errors="coerce")
+            invalid_pfi = ~(
+                valid["PFI"].isin([0, 1])
+                & np.isfinite(valid["PFI.time"].to_numpy())
+                & (valid["PFI.time"] > 0)
+            )
+            valid.loc[invalid_pfi, ["PFI", "PFI.time"]] = np.nan
         valid.index = [self._standardize_patient_id(pid) for pid in valid.index]
+        valid = valid[valid.index.astype(str).str.strip() != ""]
+        if "PFI" in valid.columns:
+            pfi_ok = (
+                valid["PFI"].isin([0, 1])
+                & np.isfinite(valid["PFI.time"].to_numpy())
+                & (valid["PFI.time"] > 0)
+            )
+            valid = valid.assign(_pfi_ok=pfi_ok.astype(int)).sort_values(
+                "_pfi_ok",
+                ascending=False,
+                kind="mergesort",
+            )
+            valid = valid.drop(columns="_pfi_ok")
         valid = valid[~valid.index.duplicated(keep="first")]
         return valid
     
