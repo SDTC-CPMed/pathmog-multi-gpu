@@ -37,6 +37,7 @@ from training.fold_train import (
     set_seed,
     train_one_fold,
 )
+from core.survival_endpoint import supported_survival_endpoints
 from training.splits import prepare_grouped_cv_splits
 from training.verbosity import log, parse_verbosity
 
@@ -71,8 +72,10 @@ def parse_args() -> argparse.Namespace:
         type=str,
         default="OS",
         help=(
-            "Survival endpoint (default OS). OS reads OS and OS.time. "
-            "PFI reads PFI and PFI.time. Ignored for classification."
+            "Survival endpoint (default OS). "
+            f"One of: {', '.join(supported_survival_endpoints())}. "
+            "OS reads OS and OS.time. PFI reads PFI and PFI.time. "
+            "Ignored for classification."
         ),
     )
     parser.add_argument(
@@ -151,8 +154,6 @@ def main() -> None:
     log(verbosity, "=" * 70, min_level=0)
     log(verbosity, f"Device: {device}", min_level=0)
     log(verbosity, f"Task: {args.task}", min_level=0)
-    if args.task == "survival":
-        log(verbosity, f"Endpoint: {args.endpoint}", min_level=0)
     log(verbosity, f"Seed: {args.seed}", min_level=0)
     log(verbosity, f"Folds: {2 if args.smoke_test else args.n_folds}", min_level=0)
     log(verbosity, f"Verbosity: {args.verbosity} ({verbosity})", min_level=0)
@@ -180,6 +181,8 @@ def main() -> None:
         endpoint=args.endpoint,
     )
     os.makedirs(config["output_dir"], exist_ok=True)
+    if config["task"] == "survival":
+        log(verbosity, f"Endpoint: {config['endpoint']}", min_level=0)
     log(verbosity, f"Data path: {config['data_path']}", min_level=0)
     if config["task"] == "classification":
         cls_dir = osp.basename(osp.dirname(config["data_path"]))
@@ -220,11 +223,19 @@ def main() -> None:
             )
         else:
             _, fold_splits = prepare_cv_splits(all_patient_ids, config)
-        save_fold_splits(config["output_dir"], fold_splits)
+        save_fold_splits(
+            config["output_dir"],
+            fold_splits,
+            endpoint=config.get("endpoint"),
+        )
         with open(schedule_path, "w") as f:
             json.dump(fold_splits, f, indent=2)
     else:
-        save_fold_splits(config["output_dir"], fold_splits)
+        save_fold_splits(
+            config["output_dir"],
+            fold_splits,
+            endpoint=config.get("endpoint"),
+        )
 
     for split in fold_splits:
         train_one_fold(

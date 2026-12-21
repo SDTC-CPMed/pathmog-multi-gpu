@@ -26,6 +26,7 @@ import os.path as osp
 
 from .survival_endpoint import (
     require_survival_endpoint_columns,
+    require_valid_survival_endpoint_values,
     resolve_survival_endpoint,
 )
 
@@ -51,6 +52,11 @@ class HierarchicalDataset(Dataset):
         self.endpoint = resolve_survival_endpoint(endpoint)
         self.event_column, self.time_column = require_survival_endpoint_columns(
             survival_df.columns,
+            self.endpoint,
+        )
+        require_valid_survival_endpoint_values(
+            survival_df,
+            self.patient_ids,
             self.endpoint,
         )
         print(f"为 {len(self.patient_ids)} 个患者初始化数据集。")

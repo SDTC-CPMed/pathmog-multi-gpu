@@ -16,9 +16,12 @@ import logging
 from pathlib import Path
 from typing import Optional, Sequence
 
+import numpy as np
 import pandas as pd
 
 from core.survival_endpoint import resolve_survival_endpoint, survival_endpoint_columns
+from data_processing.data_preparation import standardize_patient_id
+from data_processing.prepare_classification import default_raw_dir
 
 logger = logging.getLogger(__name__)
 
@@ -26,41 +29,45 @@ _PACKAGE_ROOT = Path(__file__).resolve().parents[1]
 _PROJECT_ROOT = _PACKAGE_ROOT.parent
 
 
-def standardize_patient_id(patient_id) -> str:
-    """Return the 12-character TCGA patient id when the barcode is longer."""
-    if not isinstance(patient_id, str):
-        patient_id = "" if pd.isna(patient_id) else str(patient_id)
-    if "." in patient_id:
-        patient_id = patient_id.split(".")[0]
-    if not patient_id.startswith("TCGA-"):
-        if patient_id.startswith("TCGA_"):
-            patient_id = "TCGA-" + patient_id[5:]
-        elif patient_id and not patient_id.startswith("TCGA"):
-            patient_id = "TCGA-" + patient_id
-    if patient_id.startswith("TCGA-"):
-        parts = patient_id.split("-")
-        if len(parts) >= 3:
-            return "-".join(parts[:3])
-    return patient_id
-
-
 def default_processed_dir(dataset: str) -> Path:
     """Return ``moghet/data/processed/<DATASET>``."""
     return _PACKAGE_ROOT / "data" / "processed" / dataset.strip().upper()
 
 
-def default_survival_file(dataset: str) -> Path:
-    """Find the raw survival table for ``dataset``.
+def survival_file_candidates(dataset: str) -> tuple[Path, ...]:
+    """Return raw survival-table paths searched for ``dataset``.
 
-    Search order is ``moghet/data/raw/<DATASET>/<DATASET>_survival.txt``,
-    then ``<project>/data/<DATASET>/<DATASET>_survival.txt``.
+    Folder names follow the shared raw-dir mapping, so ``COAD`` looks under
+    ``Colon``, ``KIRC`` under ``Kidney``, ``OV`` under ``Ovarian``, and
+    ``LIHC`` under ``liver``. The unmapped cohort code is also searched.
     """
     cohort = dataset.strip().upper()
     name = f"{cohort}_survival.txt"
-    candidates = (
-        _PACKAGE_ROOT / "data" / "raw" / cohort / name,
-        _PROJECT_ROOT / "data" / cohort / name,
-    )
+    mapped_raw = default_raw_dir(cohort)
+    folders = []
+    for folder in (mapped_raw.name, cohort):
+        if folder not in folders:
+            folders.append(folder)
+    candidates: list[Path] = []
+    for folder in folders:
+        candidates.append(_PACKAGE_ROOT / "data" / "raw" / folder / name)
+        candidates.append(_PROJECT_ROOT / "data" / folder / name)
+    # Keep mapped raw dir first even if default_raw_dir ever diverges.
+    ordered = [mapped_raw / name]
+    for path in candidates:
+        if path not in ordered:
+            ordered.append(path)
+    return tuple(ordered)
+
+
+def default_survival_file(dataset: str) -> Path:
+    """Find the raw survival table for ``dataset``.
+
+    Search order uses the shared raw-folder mapping, then the cohort code,
+    under ``moghet/data/raw`` and ``<project>/data``.
+    """
+    cohort = dataset.strip().upper()
+    candidates = survival_file_candidates(cohort)
     for path in candidates:
         if path.exists():
             return path
@@ -114,6 +121,7 @@ def parse_endpoint_table(
     valid = valid.loc[valid[event_col].isin([0, 1]) & (valid[time_col] > 0)]
     valid[event_col] = valid[event_col].astype(int)
     valid.index = [standardize_patient_id(pid) for pid in valid.index]
+    valid = valid[valid.index.astype(str).str.strip() != ""]
     valid = valid[~valid.index.duplicated(keep="first")]
     return valid
 
@@ -122,12 +130,15 @@ def attach_survival_endpoints(
     processed_dir: Path,
     survival_file: Path,
     endpoints: Sequence[str] = ("PFI",),
+    allow_missing: bool = True,
 ) -> pd.DataFrame:
     """Write endpoint columns onto the existing processed survival table.
 
     ``OS`` and ``OS.time`` are left unchanged. Graphs are not rebuilt.
-    Every processed patient id must have a valid row for each requested
-    endpoint. Missing labels raise instead of being filled in.
+    Patients without a valid requested endpoint keep ``NaN`` in those
+    columns when ``allow_missing`` is true. Training then drops those
+    patients for that endpoint. Missing labels are never filled with a
+    fabricated event or time.
 
     Parameters
     ----------
@@ -138,6 +149,9 @@ def attach_survival_endpoints(
     endpoints : sequence of str, default=("PFI",)
         Endpoints to attach. ``OS`` is accepted and still does not replace
         the existing OS columns.
+    allow_missing : bool, default=True
+        If true, write ``NaN`` for processed patients who lack a valid
+        endpoint row. If false, missing labels raise.
 
     Returns
     -------
@@ -171,6 +185,7 @@ def attach_survival_endpoints(
     raw = pd.read_csv(survival_file, sep="\t")
     updated = existing.copy()
     original_os = updated.loc[:, ["OS", "OS.time"]].copy()
+    attached_any = False
 
     for endpoint in endpoints:
         resolved = resolve_survival_endpoint(endpoint)
@@ -179,18 +194,45 @@ def attach_survival_endpoints(
         parsed = parse_endpoint_table(raw, resolved)
         event_col, time_col = survival_endpoint_columns(resolved)
         missing = [pid for pid in updated.index if pid not in parsed.index]
-        if missing:
+        if missing and not allow_missing:
             preview = ", ".join(missing[:5])
             raise ValueError(
                 f"{len(missing)} processed patients have no valid {resolved} "
                 f"label in {survival_file}: {preview}"
             )
-        aligned = parsed.loc[updated.index]
-        updated[event_col] = aligned[event_col].astype(int)
-        updated[time_col] = aligned[time_col]
+        if missing:
+            preview = ", ".join(missing[:5])
+            logger.warning(
+                "%s processed patients have no valid %s label in %s; "
+                "writing NaN and leaving OS / OS.time unchanged: %s",
+                len(missing),
+                resolved,
+                survival_file,
+                preview,
+            )
+        if parsed.empty and missing:
+            raise ValueError(
+                f"No processed patient has a valid {resolved} label in "
+                f"{survival_file}. Refusing to invent labels."
+            )
+        updated[event_col] = np.nan
+        updated[time_col] = np.nan
+        present = [pid for pid in updated.index if pid in parsed.index]
+        if present:
+            aligned = parsed.loc[present]
+            updated.loc[present, event_col] = aligned[event_col].astype(int)
+            updated.loc[present, time_col] = aligned[time_col]
+        attached_any = True
 
     if not updated.loc[:, ["OS", "OS.time"]].equals(original_os):
         raise RuntimeError("Attaching endpoints changed OS or OS.time")
+
+    if not attached_any:
+        logger.warning(
+            "No extra endpoint columns were attached; %s was left unchanged.",
+            survival_path,
+        )
+        return updated
 
     updated.to_csv(survival_path)
     n_events = int((updated["PFI"] == 1).sum()) if "PFI" in updated.columns else 0
@@ -201,10 +243,12 @@ def attach_survival_endpoints(
         len(updated),
     )
     if "PFI" in updated.columns:
+        n_missing = int(updated["PFI"].isna().sum())
         logger.info(
-            "PFI events=%s censored=%s",
+            "PFI events=%s censored=%s missing=%s",
             n_events,
             int((updated["PFI"] == 0).sum()),
+            n_missing,
         )
     return updated
 
@@ -226,14 +270,27 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         "--survival-file",
         default=None,
         help=(
-            "Raw survival table. Default: moghet/data/raw/<DATASET>/<DATASET>_survival.txt "
-            "or data/<DATASET>/<DATASET>_survival.txt"
+            "Raw survival table. Default search uses the shared raw-folder "
+            "mapping under moghet/data/raw and data/."
         ),
     )
     parser.add_argument(
         "--endpoint",
         default="PFI",
         help="Endpoint to attach (default PFI). OS columns are never replaced.",
+    )
+    parser.add_argument(
+        "--allow-missing",
+        action="store_true",
+        help=(
+            "Write NaN when a processed patient has no valid endpoint row. "
+            "This is the default; OS / OS.time stay unchanged."
+        ),
+    )
+    parser.add_argument(
+        "--require-complete",
+        action="store_true",
+        help="Raise if any processed patient lacks a valid endpoint row.",
     )
     return parser.parse_args(argv)
 
@@ -254,6 +311,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         processed_dir,
         survival_file,
         endpoints=(args.endpoint,),
+        allow_missing=not args.require_complete,
     )
 
 

@@ -34,6 +34,7 @@ from core.data_loader import ClassificationDataset, HierarchicalDataset, hierarc
 from core.survival_endpoint import (
     require_survival_endpoint_columns,
     resolve_survival_endpoint,
+    survival_endpoint_valid_mask,
 )
 from models import HierarchicalGNNModel
 from training.engine import evaluate, train_one_epoch
@@ -365,11 +366,22 @@ def load_aligned_patient_ids(config: Dict[str, Any]) -> Tuple[np.ndarray, pd.Dat
     """
     survival_df = pd.read_csv(config["survival_data_path"], index_col=0)
     clinical_df = pd.read_csv(config["clinical_data_path"], index_col=0)
+    endpoint = config.get("endpoint", "OS")
     require_survival_endpoint_columns(
         survival_df.columns,
-        config.get("endpoint", "OS"),
+        endpoint,
         source=config["survival_data_path"],
     )
+    valid_mask = survival_endpoint_valid_mask(survival_df, endpoint)
+    n_dropped = int((~valid_mask).sum())
+    if n_dropped:
+        log(
+            1,
+            f"Dropping {n_dropped} patients with invalid {resolve_survival_endpoint(endpoint)} "
+            "labels (NaN, event not in {0, 1}, or time <= 0)",
+            min_level=1,
+        )
+    survival_df = survival_df.loc[valid_mask]
 
     common_patients = sorted(list(set(survival_df.index) & set(clinical_df.index)))
     data_files_path = config["data_path"]
@@ -468,13 +480,20 @@ def prepare_cv_splits(
     return test_patient_ids, fold_splits
 
 
-def save_fold_splits(output_dir: str, fold_splits: Sequence[Dict[str, Any]]) -> None:
+def save_fold_splits(
+    output_dir: str,
+    fold_splits: Sequence[Dict[str, Any]],
+    endpoint: Optional[str] = None,
+) -> None:
     """Write split_info.json under each fold_* directory before training starts."""
     for split in fold_splits:
         fold_dir = osp.join(output_dir, f"fold_{split['fold']}")
         os.makedirs(fold_dir, exist_ok=True)
+        payload = dict(split)
+        if endpoint is not None:
+            payload["endpoint"] = endpoint
         with open(osp.join(fold_dir, "split_info.json"), "w") as f:
-            json.dump(split, f, indent=2)
+            json.dump(payload, f, indent=2)
 
 
 def load_cv_splits(output_dir: str) -> Optional[List[Dict[str, Any]]]:
@@ -569,7 +588,7 @@ def train_one_fold(
 
     log(
         verbosity,
-        f"[Fold {fold}] device={device} | "
+        f"[Fold {fold}] device={device} | endpoint={endpoint} | "
         f"train={len(train_patient_ids)} val={len(val_patient_ids)} "
         f"test={len(test_patient_ids)}",
         min_level=0,
@@ -684,6 +703,7 @@ def train_one_fold(
 
     split_info = {
         "fold": fold,
+        "endpoint": endpoint,
         "train_patient_ids": train_patient_ids.tolist(),
         "val_patient_ids": val_patient_ids.tolist(),
         "test_patient_ids": test_patient_ids.tolist(),
@@ -837,6 +857,7 @@ def train_one_fold(
 
     result = {
         "fold": fold,
+        "endpoint": endpoint,
         "device": str(device),
         "best_validation_c_index": float(best_val_c_index),
         "best_validation_auc": float(best_val_auc),
