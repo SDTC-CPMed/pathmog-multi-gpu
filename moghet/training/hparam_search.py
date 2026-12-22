@@ -1,9 +1,11 @@
 #!/usr/bin/env python
-"""Optuna search for tumor vs adjacent-normal classification.
+"""Optuna search for the classification head and the Cox survival head.
 
 Cox survival stays the default trainer. This module is optional: nothing
 under ``training.train`` or ``training.train_multi_gpu`` imports it, and
-Optuna is imported only when a search actually starts.
+Optuna is imported only when a search actually starts. The default search
+task is classification. ``--task survival`` runs the Cox search in
+``training.survival_hparam_search``.
 
 The objective is the lower validation AUROC of two seeds on one
 donor-grouped selection holdout. A setting that scores well from only one
@@ -119,15 +121,21 @@ def objective_seeds(base_seed: int, trial_number: int) -> Tuple[int, int]:
     return first, first + 1
 
 
-def worse_seed_record(records: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
-    """Return the seed record with the lower finite validation AUROC.
+def worse_seed_record(
+    records: Sequence[Dict[str, Any]],
+    score_key: str = "val_auroc",
+) -> Dict[str, Any]:
+    """Return the seed record with the lower finite validation score.
 
     A non-finite score is worse than every finite score, including 0.
 
     Parameters
     ----------
     records : sequence of dict
-        Each record has ``val_auroc``.
+        Each record has ``score_key``. Classification uses ``val_auroc``.
+        The Cox search uses ``val_c_index``.
+    score_key : str, default="val_auroc"
+        Validation metric stored on each seed record.
 
     Returns
     -------
@@ -138,7 +146,7 @@ def worse_seed_record(records: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
         raise ValueError("worse_seed_record requires at least one seed record")
 
     def _score(record: Dict[str, Any]) -> float:
-        value = float(record["val_auroc"])
+        value = float(record[score_key])
         if not np.isfinite(value):
             return -np.inf
         return value
@@ -340,6 +348,8 @@ def default_output_dir(
     dataset: str,
     package_root: Optional[Path] = None,
     cls_dirname: Optional[str] = None,
+    task: str = "classification",
+    endpoint: str = "OS",
 ) -> Path:
     """Return the default Optuna run directory.
 
@@ -353,14 +363,24 @@ def default_output_dir(
         Classification directory under ``data/processed``. When set, the
         default is ``results/<cls_dirname>_hpo`` so a GTEx search does not
         write into ``<dataset>_cls_hpo``.
+    task : str, default="classification"
+        ``classification`` keeps the current directory names. ``survival``
+        writes ``results/<dataset>_<endpoint>_hpo``.
+    endpoint : str, default="OS"
+        Survival endpoint used only when ``task`` is ``survival``.
 
     Returns
     -------
     pathlib.Path
         ``<moghet>/results/<dataset>_cls_hpo``, or
         ``<moghet>/results/<cls_dirname>_hpo`` when ``cls_dirname`` is set.
+        A survival search uses ``<dataset>_<endpoint>_hpo``.
     """
     root = _PACKAGE_ROOT if package_root is None else Path(package_root)
+    task_name = str(task).strip().lower()
+    if task_name == "survival":
+        endpoint_name = str(endpoint).strip().lower()
+        return root / "results" / f"{dataset.strip().lower()}_{endpoint_name}_hpo"
     if cls_dirname is not None and str(cls_dirname).strip():
         name = str(cls_dirname).strip().lower()
         return root / "results" / f"{name}_hpo"
@@ -815,6 +835,12 @@ def _holdout_mismatches(
     max_batch_size: int,
     objective: str,
     n_objective_seeds: int,
+    required_keys: Sequence[str] = (
+        "train_sample_ids",
+        "val_sample_ids",
+        "test_sample_ids",
+    ),
+    expected_fields: Optional[Dict[str, Any]] = None,
 ) -> List[str]:
     problems = []
     if int(saved.get("seed", -1)) != int(seed):
@@ -833,9 +859,12 @@ def _holdout_mismatches(
         problems.append(
             f"n_objective_seeds saved={saved_seeds} requested={n_objective_seeds}"
         )
-    for key in ("train_sample_ids", "val_sample_ids", "test_sample_ids"):
+    for key in required_keys:
         if not saved.get(key):
             problems.append(f"missing {key}")
+    for key, expected in (expected_fields or {}).items():
+        if saved.get(key) != expected:
+            problems.append(f"{key} saved={saved.get(key)} requested={expected}")
     return problems
 
 
@@ -849,6 +878,12 @@ def resolve_holdout_split(
     objective: str,
     n_objective_seeds: int,
     build_split,
+    required_keys: Sequence[str] = (
+        "train_sample_ids",
+        "val_sample_ids",
+        "test_sample_ids",
+    ),
+    expected_fields: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Reuse ``holdout_split.json`` when a study exists, or write a new one.
 
@@ -876,6 +911,8 @@ def resolve_holdout_split(
             max_batch_size,
             objective,
             n_objective_seeds,
+            required_keys=required_keys,
+            expected_fields=expected_fields,
         )
         if problems:
             raise ValueError(
@@ -890,6 +927,8 @@ def resolve_holdout_split(
     payload["max_batch_size"] = int(max_batch_size)
     payload["objective"] = str(objective)
     payload["n_objective_seeds"] = int(n_objective_seeds)
+    if expected_fields:
+        payload.update(expected_fields)
     _write_json(holdout_path, payload)
     return payload
 
@@ -1343,9 +1382,10 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     """
     parser = argparse.ArgumentParser(
         description=(
-            "Optuna TPE search for classification. Objective is the lower "
-            "validation AUROC of two seeds. Weight decay stays at or below "
-            "the learning rate. GNN widths stay frozen."
+            "Optuna TPE search. The default task is classification, scored by "
+            "the lower validation AUROC of two seeds. --task survival scores "
+            "the lower validation C-index of two seeds. Weight decay stays at "
+            "or below the learning rate. GNN widths stay frozen."
         )
     )
     parser.add_argument(
@@ -1353,7 +1393,27 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         type=str,
         default="BRCA",
         choices=list(_DATASETS),
-        help="TCGA cohort with a prepared classification directory",
+        help="TCGA cohort with a prepared classification or survival directory",
+    )
+    parser.add_argument(
+        "--task",
+        type=str,
+        default="classification",
+        choices=["classification", "survival"],
+        help=(
+            "classification (default) searches the tumor-versus-normal head. "
+            "survival searches the Cox head."
+        ),
+    )
+    parser.add_argument(
+        "--endpoint",
+        type=str,
+        default="OS",
+        help=(
+            "Survival endpoint for --task survival (default OS). "
+            "OS reads OS and OS.time. PFI reads PFI and PFI.time. "
+            "Rejected when --task classification and the value is not OS."
+        ),
     )
     parser.add_argument(
         "--cls-dirname",
@@ -1422,8 +1482,11 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument(
         "--max-batch-size",
         type=int,
-        default=DEFAULT_MAX_BATCH_SIZE,
-        help="Largest batch size to search. Choices are powers of two up to this cap (default 16)",
+        default=None,
+        help=(
+            "Largest batch size to search. Choices are powers of two up to "
+            "this cap. Default 16 for classification and 32 for survival."
+        ),
     )
     parser.add_argument(
         "--val-size",
@@ -1472,14 +1535,58 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
 
 
 def main(argv: Optional[Sequence[str]] = None) -> None:
-    """CLI entry point. Survival training is not invoked."""
+    """CLI entry point. Classification stays the default search."""
     args = parse_args(argv)
     verbosity = parse_verbosity(args.verbosity)
+    task = str(args.task).strip().lower()
+    if task == "classification" and str(args.endpoint).strip().upper() != "OS":
+        raise ValueError(
+            "--endpoint is a survival option. Pass --task survival to search "
+            f"the Cox head, or leave --endpoint at OS. Got {args.endpoint!r}."
+        )
+    if task == "survival" and args.cls_dirname:
+        raise ValueError(
+            "--cls-dirname selects a classification directory and cannot be "
+            "used with --task survival."
+        )
+    max_batch_size = args.max_batch_size
+    if max_batch_size is None:
+        max_batch_size = 32 if task == "survival" else DEFAULT_MAX_BATCH_SIZE
     output_dir = (
         Path(args.output_dir)
         if args.output_dir
-        else default_output_dir(args.dataset, cls_dirname=args.cls_dirname)
+        else default_output_dir(
+            args.dataset,
+            cls_dirname=args.cls_dirname,
+            task=task,
+            endpoint=args.endpoint,
+        )
     )
+    if task == "survival":
+        from training.survival_hparam_search import run_survival_search
+
+        run_survival_search(
+            args.dataset,
+            output_dir,
+            endpoint=args.endpoint,
+            study_db=args.study_db,
+            best_params=args.best_params,
+            n_trials=args.n_trials,
+            max_epochs=args.max_epochs,
+            patience=args.patience,
+            retrain_epochs=args.retrain_epochs,
+            retrain_patience=args.retrain_patience,
+            max_batch_size=max_batch_size,
+            val_size=args.val_size,
+            seed=args.seed,
+            accumulation_steps=args.accumulation_steps,
+            amp=args.amp,
+            num_workers=args.dataloader_workers,
+            device=args.device,
+            skip_retrain=args.skip_retrain,
+            verbosity=verbosity,
+        )
+        return
     run_search(
         args.dataset,
         output_dir,
@@ -1490,7 +1597,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         patience=args.patience,
         retrain_epochs=args.retrain_epochs,
         retrain_patience=args.retrain_patience,
-        max_batch_size=args.max_batch_size,
+        max_batch_size=max_batch_size,
         val_size=args.val_size,
         seed=args.seed,
         accumulation_steps=args.accumulation_steps,
