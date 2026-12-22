@@ -56,6 +56,10 @@ if str(_PACKAGE_ROOT) not in sys.path:
     sys.path.insert(0, str(_PACKAGE_ROOT))
 
 from core.data_loader import ClassificationDataset, hierarchical_collate_fn
+from core.survival_endpoint import (
+    resolve_survival_endpoint,
+    supported_survival_endpoints,
+)
 from models import HierarchicalGNNModel
 from training.engine import evaluate, train_one_epoch
 from training.fold_train import build_config, load_classification_samples, set_seed
@@ -378,8 +382,17 @@ def default_output_dir(
     """
     root = _PACKAGE_ROOT if package_root is None else Path(package_root)
     task_name = str(task).strip().lower()
+    if task_name not in {"classification", "survival"}:
+        raise ValueError(
+            f"Unknown search task {task!r}. Expected classification or survival."
+        )
     if task_name == "survival":
-        endpoint_name = str(endpoint).strip().lower()
+        if cls_dirname is not None:
+            raise ValueError(
+                "cls_dirname selects a classification directory and cannot be "
+                "used with task='survival'."
+            )
+        endpoint_name = resolve_survival_endpoint(endpoint).lower()
         return root / "results" / f"{dataset.strip().lower()}_{endpoint_name}_hpo"
     if cls_dirname is not None and str(cls_dirname).strip():
         name = str(cls_dirname).strip().lower()
@@ -1373,7 +1386,7 @@ def run_search(
 
 
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
-    """Parse the classification hyperparameter-search CLI.
+    """Parse the classification or Cox hyperparameter-search CLI.
 
     Parameters
     ----------
@@ -1411,7 +1424,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         default="OS",
         help=(
             "Survival endpoint for --task survival (default OS). "
-            "OS reads OS and OS.time. PFI reads PFI and PFI.time. "
+            f"Supported values: {', '.join(supported_survival_endpoints())}. "
             "Rejected when --task classification and the value is not OS."
         ),
     )
@@ -1431,7 +1444,8 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         help=(
             "Run directory for study.db, best_params.json, and the retrain. "
             "Default: <moghet>/results/<dataset>_cls_hpo, or "
-            "<moghet>/results/<cls-dirname>_hpo when --cls-dirname is set."
+            "<moghet>/results/<cls-dirname>_hpo when --cls-dirname is set. "
+            "A survival search defaults to <dataset>_<endpoint>_hpo."
         ),
     )
     parser.add_argument(
@@ -1452,14 +1466,18 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         default=DEFAULT_N_TRIALS,
         help=(
             "Optuna settings (default 12). Each setting is trained from two "
-            "seeds, and the lower validation AUROC is the objective."
+            "seeds. Classification uses the lower validation AUROC. "
+            "Survival uses the lower validation C-index."
         ),
     )
     parser.add_argument(
         "--max-epochs",
         type=int,
         default=DEFAULT_MAX_EPOCHS,
-        help="Epochs per short trial (default 15), with early stopping on val AUROC",
+        help=(
+            "Epochs per short trial (default 15), with early stopping on "
+            "validation AUROC for classification or validation C-index for survival"
+        ),
     )
     parser.add_argument(
         "--patience",
@@ -1544,7 +1562,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             "--endpoint is a survival option. Pass --task survival to search "
             f"the Cox head, or leave --endpoint at OS. Got {args.endpoint!r}."
         )
-    if task == "survival" and args.cls_dirname:
+    if task == "survival" and args.cls_dirname is not None:
         raise ValueError(
             "--cls-dirname selects a classification directory and cannot be "
             "used with --task survival."

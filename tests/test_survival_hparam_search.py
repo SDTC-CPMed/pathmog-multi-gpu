@@ -27,6 +27,7 @@ from training.hparam_search import (  # noqa: E402
 from training.survival_hparam_search import (  # noqa: E402
     SURVIVAL_OBJECTIVE_NAME,
     apply_survival_trial_params,
+    fit_clinical_preprocessor,
     make_survival_holdout,
     run_survival_search,
     suggest_survival_trial_params,
@@ -163,9 +164,218 @@ def test_survival_cli_defaults_and_rejects_crossed_flags(tmp_path):
                 "1",
             ]
         )
+    with pytest.raises(ValueError, match="--cls-dirname"):
+        main(
+            [
+                "--task",
+                "survival",
+                "--cls-dirname",
+                "",
+                "--skip-retrain",
+                "--n-trials",
+                "1",
+            ]
+        )
+
+
+def test_default_output_dir_rejects_blank_or_unknown_task_and_endpoint(tmp_path):
+    os_dir = default_output_dir(
+        "PRAD",
+        package_root=tmp_path,
+        task="survival",
+        endpoint="",
+    )
+    assert os_dir.name == "prad_os_hpo"
+    with pytest.raises(ValueError, match="endpoint"):
+        default_output_dir(
+            "PRAD",
+            package_root=tmp_path,
+            task="survival",
+            endpoint="../evil",
+        )
+    with pytest.raises(ValueError, match="endpoint"):
+        default_output_dir(
+            "PRAD",
+            package_root=tmp_path,
+            task="survival",
+            endpoint="DFS",
+        )
+    with pytest.raises(ValueError, match="task"):
+        default_output_dir("PRAD", package_root=tmp_path, task="cox")
+    with pytest.raises(ValueError, match="cls_dirname"):
+        default_output_dir(
+            "PRAD",
+            package_root=tmp_path,
+            task="survival",
+            endpoint="PFI",
+            cls_dirname="PRAD_cls",
+        )
+
+
+def test_main_dispatches_survival_with_default_batch_and_output_dir(tmp_path, monkeypatch):
+    captured = {}
+
+    def fake_survival(dataset, output_dir, **kwargs):
+        captured["dataset"] = dataset
+        captured["output_dir"] = Path(output_dir)
+        captured["kwargs"] = kwargs
+        return {}
+
+    def fake_classification(dataset, output_dir, **kwargs):
+        captured["cls_batch"] = kwargs["max_batch_size"]
+        return {}
+
+    monkeypatch.setattr(
+        "training.survival_hparam_search.run_survival_search",
+        fake_survival,
+    )
+    monkeypatch.setattr("training.hparam_search.run_search", fake_classification)
+    monkeypatch.setattr(
+        "training.hparam_search.default_output_dir",
+        lambda *args, **kwargs: tmp_path / "prad_pfi_hpo",
+    )
+    main(
+        [
+            "--task",
+            "survival",
+            "--dataset",
+            "PRAD",
+            "--endpoint",
+            "PFI",
+            "--skip-retrain",
+            "--n-trials",
+            "1",
+        ]
+    )
+    assert captured["dataset"] == "PRAD"
+    assert captured["output_dir"] == tmp_path / "prad_pfi_hpo"
+    assert captured["kwargs"]["max_batch_size"] == 32
+    assert captured["kwargs"]["endpoint"] == "PFI"
+
+    main(["--skip-retrain", "--n-trials", "1", "--output-dir", str(tmp_path / "cls")])
+    assert captured["cls_batch"] == 16
+
+
+def test_clinical_preprocessor_one_hot_encodes_string_and_category_columns():
+    frame = pd.DataFrame(
+        {
+            "age": [50.0, 61.0, 55.0],
+            "zone": pd.Series(["a", "b", "a"], dtype="string"),
+            "site": pd.Series(["x", "y", "x"], dtype="category"),
+        }
+    )
+    preprocessor = fit_clinical_preprocessor(frame)
+    encoded = np.asarray(preprocessor.transform(frame), dtype=float)
+    assert encoded.shape[0] == 3
+    assert encoded.shape[1] > 1
+    assert np.isfinite(encoded).all()
+
+
+def test_train_survival_holdout_rejects_empty_test_ids():
+    config = _survival_config()
+    config["model_params"] = {
+        **FROZEN_GNN_WIDTHS,
+        "dropout_rate": 0.1,
+        "task": "survival",
+    }
+    with pytest.raises(ValueError, match="empty"):
+        train_survival_holdout(
+            config,
+            ["TCGA-HC-0001"],
+            ["TCGA-HC-0002"],
+            pd.DataFrame(),
+            pd.DataFrame(),
+            torch.device("cpu"),
+            test_ids=[],
+        )
+
+
+def _survival_search_tables():
+    patient_ids = np.array([f"TCGA-HC-{index:04d}" for index in range(40)])
+    survival = pd.DataFrame(
+        {
+            "PFI": [1.0 if index % 4 == 0 else 0.0 for index in range(40)],
+            "PFI.time": [100.0 + index for index in range(40)],
+            "OS": [1.0 if index % 5 == 0 else 0.0 for index in range(40)],
+            "OS.time": [200.0 + index for index in range(40)],
+        },
+        index=patient_ids,
+    )
+    clinical = pd.DataFrame({"age": np.linspace(40, 70, 40)}, index=patient_ids)
+    return patient_ids, survival, clinical
+
+
+def _patch_survival_search(monkeypatch, patient_ids, survival, clinical, fake_train):
+    def build_without_cohort_files(*args, **kwargs):
+        kwargs.setdefault("num_pathways", 3)
+        return build_config(*args, **kwargs)
+
+    monkeypatch.setattr(
+        "training.survival_hparam_search.build_config",
+        build_without_cohort_files,
+    )
+    monkeypatch.setattr(
+        "training.survival_hparam_search.load_aligned_patient_ids",
+        lambda config: (patient_ids, survival, clinical),
+    )
+    monkeypatch.setattr(
+        "training.survival_hparam_search.train_survival_holdout",
+        fake_train,
+    )
+
+
+def test_survival_search_rejects_bad_batch_size_before_writing(tmp_path, monkeypatch):
+    patient_ids, survival, clinical = _survival_search_tables()
+
+    def fake_train(*args, **kwargs):
+        raise AssertionError("invalid max_batch_size must fail before training")
+
+    _patch_survival_search(monkeypatch, patient_ids, survival, clinical, fake_train)
+    output_dir = tmp_path / "bad_batch"
+    with pytest.raises(ValueError, match="max_batch_size"):
+        run_survival_search(
+            "PRAD",
+            output_dir,
+            endpoint="PFI",
+            n_trials=1,
+            max_epochs=1,
+            patience=1,
+            max_batch_size=0,
+            verbosity=0,
+            device="cpu",
+            skip_retrain=True,
+        )
+    assert not output_dir.exists()
+
+
+def test_survival_search_rejects_single_class_events(tmp_path, monkeypatch):
+    patient_ids, survival, clinical = _survival_search_tables()
+    survival = survival.copy()
+    survival["PFI"] = 0.0
+
+    def fake_train(*args, **kwargs):
+        raise AssertionError("single-class events must fail before training")
+
+    _patch_survival_search(monkeypatch, patient_ids, survival, clinical, fake_train)
+    output_dir = tmp_path / "one_class"
+    with pytest.raises(ValueError, match="events and censored"):
+        run_survival_search(
+            "PRAD",
+            output_dir,
+            endpoint="PFI",
+            n_trials=1,
+            max_epochs=1,
+            patience=1,
+            max_batch_size=4,
+            verbosity=0,
+            device="cpu",
+            skip_retrain=True,
+        )
+    assert not (output_dir / "holdout_split.json").exists()
 
 
 def test_survival_search_reports_both_seeds_and_the_lower_test_score(tmp_path, monkeypatch):
+    pytest.importorskip("optuna")
     patient_ids = np.array([f"TCGA-HC-{index:04d}" for index in range(40)])
     survival = pd.DataFrame(
         {
@@ -252,8 +462,168 @@ def test_survival_search_reports_both_seeds_and_the_lower_test_score(tmp_path, m
     holdout = json.loads((tmp_path / "search" / "holdout_split.json").read_text())
     assert holdout["task"] == "survival"
     assert holdout["endpoint"] == "PFI"
+    assert holdout["dataset"] == "PRAD"
     assert holdout["objective"] == "min_val_c_index"
     assert set(holdout["train_patient_ids"]).isdisjoint(holdout["test_patient_ids"])
+
+
+def test_survival_search_resume_reuses_holdout_and_rejects_mismatches(tmp_path, monkeypatch):
+    pytest.importorskip("optuna")
+    patient_ids, survival, clinical = _survival_search_tables()
+    calls = {"n": 0}
+
+    def fake_train(
+        config,
+        train_ids,
+        val_ids,
+        survival_df,
+        clinical_df,
+        device,
+        verbosity=1,
+        num_workers=0,
+        run_dir=None,
+        test_ids=None,
+    ):
+        calls["n"] += 1
+        return {"val_c_index": 0.61, "val_auc": 0.6, "best_epoch": 1}
+
+    _patch_survival_search(monkeypatch, patient_ids, survival, clinical, fake_train)
+    output_dir = tmp_path / "resume"
+    first = run_survival_search(
+        "PRAD",
+        output_dir,
+        endpoint="PFI",
+        n_trials=1,
+        max_epochs=1,
+        patience=1,
+        max_batch_size=4,
+        seed=42,
+        verbosity=0,
+        device="cpu",
+        skip_retrain=True,
+    )
+    saved = json.loads((output_dir / "holdout_split.json").read_text())
+    assert first["endpoint"] == "PFI"
+    assert calls["n"] == 2
+
+    resumed = run_survival_search(
+        "PRAD",
+        output_dir,
+        endpoint="PFI",
+        n_trials=1,
+        max_epochs=1,
+        patience=1,
+        max_batch_size=4,
+        seed=42,
+        verbosity=0,
+        device="cpu",
+        skip_retrain=True,
+    )
+    reused = json.loads((output_dir / "holdout_split.json").read_text())
+    assert reused["train_patient_ids"] == saved["train_patient_ids"]
+    assert reused["test_patient_ids"] == saved["test_patient_ids"]
+    assert resumed["endpoint"] == "PFI"
+
+    with pytest.raises(ValueError, match="endpoint"):
+        run_survival_search(
+            "PRAD",
+            output_dir,
+            endpoint="OS",
+            n_trials=1,
+            max_epochs=1,
+            patience=1,
+            max_batch_size=4,
+            seed=42,
+            verbosity=0,
+            device="cpu",
+            skip_retrain=True,
+        )
+    with pytest.raises(ValueError, match="dataset"):
+        run_survival_search(
+            "BRCA",
+            output_dir,
+            endpoint="PFI",
+            n_trials=1,
+            max_epochs=1,
+            patience=1,
+            max_batch_size=4,
+            seed=42,
+            verbosity=0,
+            device="cpu",
+            skip_retrain=True,
+        )
+    with pytest.raises(ValueError, match="max_batch_size"):
+        run_survival_search(
+            "PRAD",
+            output_dir,
+            endpoint="PFI",
+            n_trials=1,
+            max_epochs=1,
+            patience=1,
+            max_batch_size=8,
+            seed=42,
+            verbosity=0,
+            device="cpu",
+            skip_retrain=True,
+        )
+
+    saved["task"] = "classification"
+    (output_dir / "holdout_split.json").write_text(json.dumps(saved))
+    with pytest.raises(ValueError, match="task"):
+        run_survival_search(
+            "PRAD",
+            output_dir,
+            endpoint="PFI",
+            n_trials=1,
+            max_epochs=1,
+            patience=1,
+            max_batch_size=4,
+            seed=42,
+            verbosity=0,
+            device="cpu",
+            skip_retrain=True,
+        )
+
+
+def test_survival_search_records_a_non_finite_trial_as_zero(tmp_path, monkeypatch):
+    pytest.importorskip("optuna")
+    patient_ids, survival, clinical = _survival_search_tables()
+
+    def fake_train(
+        config,
+        train_ids,
+        val_ids,
+        survival_df,
+        clinical_df,
+        device,
+        verbosity=1,
+        num_workers=0,
+        run_dir=None,
+        test_ids=None,
+    ):
+        return {"val_c_index": float("nan"), "val_auc": float("nan"), "best_epoch": -1}
+
+    _patch_survival_search(monkeypatch, patient_ids, survival, clinical, fake_train)
+    payload = run_survival_search(
+        "PRAD",
+        tmp_path / "nan_trial",
+        endpoint="PFI",
+        n_trials=1,
+        max_epochs=1,
+        patience=1,
+        max_batch_size=4,
+        seed=42,
+        verbosity=0,
+        device="cpu",
+        skip_retrain=True,
+    )
+    assert payload["best_value"] == pytest.approx(0.0)
+    optuna = pytest.importorskip("optuna")
+    study = optuna.load_study(
+        study_name="prad_pfi_survival",
+        storage=f"sqlite:///{tmp_path / 'nan_trial' / 'study.db'}",
+    )
+    assert study.best_trial.user_attrs["val_c_index_non_finite"] is True
 
 
 def _pathway_graph(n_genes: int, pathway_idx: int) -> HeteroData:
@@ -323,7 +693,7 @@ def test_survival_holdout_trains_on_cpu_with_clinical_features(tmp_path):
         torch.device("cpu"),
         verbosity=0,
         run_dir=tmp_path / "fit",
-        test_ids=patient_ids[9:],
+        test_ids=np.asarray(patient_ids[9:]),
     )
     assert np.isfinite(metrics["val_c_index"])
     assert np.isfinite(metrics["test_c_index"])

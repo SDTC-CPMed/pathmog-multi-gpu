@@ -57,8 +57,10 @@ from training.hparam_search import (
 from training.splits import grouped_train_val_test_split
 from training.verbosity import log
 
+_PACKAGE_ROOT = Path(__file__).resolve().parents[1]
 SURVIVAL_OBJECTIVE_NAME = "min_val_c_index"
 DEFAULT_SURVIVAL_MAX_BATCH_SIZE = 32
+_CATEGORICAL_DTYPES = ["object", "string", "category"]
 _SURVIVAL_HOLDOUT_KEYS = (
     "train_patient_ids",
     "val_patient_ids",
@@ -192,12 +194,14 @@ def make_survival_holdout(
 def fit_clinical_preprocessor(train_clinical_df: pd.DataFrame) -> ColumnTransformer:
     """Fit the survival clinical transform on the training patients only.
 
-    Numeric columns are median-imputed and scaled. Object columns are
-    imputed and one-hot encoded. The same split of columns is used by
-    ``train_one_fold``.
+    Numeric columns are median-imputed and scaled. Object, pandas string,
+    and category columns are imputed and one-hot encoded. The same split of
+    columns is used by ``train_one_fold``.
     """
     numeric_features = train_clinical_df.select_dtypes(include=np.number).columns.tolist()
-    categorical_features = train_clinical_df.select_dtypes(include="object").columns.tolist()
+    categorical_features = train_clinical_df.select_dtypes(
+        include=_CATEGORICAL_DTYPES
+    ).columns.tolist()
     transformers = []
     if numeric_features:
         transformers.append(
@@ -296,8 +300,13 @@ def train_survival_holdout(
 
     train_ids = [str(patient_id) for patient_id in train_ids]
     val_ids = [str(patient_id) for patient_id in val_ids]
+    test_id_list = (
+        None if test_ids is None else [str(patient_id) for patient_id in test_ids]
+    )
     if not train_ids or not val_ids:
         raise ValueError("Survival holdout needs non-empty train and validation ids")
+    if test_id_list is not None and not test_id_list:
+        raise ValueError("test_ids was set but empty")
 
     endpoint = resolve_survival_endpoint(config.get("endpoint"))
     preprocessor = fit_clinical_preprocessor(clinical_df.loc[train_ids])
@@ -407,7 +416,7 @@ def train_survival_holdout(
             best_val_auc = val_auc
             best_epoch = epoch + 1
             early_stopping_counter = 0
-            if run_dir is not None or test_ids:
+            if run_dir is not None or test_id_list is not None:
                 best_state = {
                     key: value.detach().cpu().clone()
                     for key, value in model.state_dict().items()
@@ -437,10 +446,7 @@ def train_survival_holdout(
         "val_auc": float(best_val_auc),
         "best_epoch": int(best_epoch),
     }
-    if test_ids:
-        test_id_list = [str(patient_id) for patient_id in test_ids]
-        if not test_id_list:
-            raise ValueError("test_ids was set but empty")
+    if test_id_list is not None:
         if best_state is not None:
             model.load_state_dict(best_state)
         test_features = _feature_dict(preprocessor, clinical_df, test_id_list)
@@ -488,7 +494,7 @@ def _survival_base_config(
 ) -> Dict[str, Any]:
     """Build a survival config and freeze GNN widths."""
     config = build_config(
-        str(Path(__file__).resolve().parents[1]),
+        str(_PACKAGE_ROOT),
         dataset,
         seed=seed,
         epochs=epochs,
@@ -559,10 +565,13 @@ def run_survival_search(
         raise ValueError("max_epochs and retrain_epochs must be >= 1")
     if patience < 1 or retrain_patience < 1:
         raise ValueError("patience must be >= 1")
+    batch_size_choices(max_batch_size)
+    if not 0.0 < float(val_size) < 1.0:
+        raise ValueError(f"val_size must be between 0 and 1, got {val_size}")
 
     endpoint = resolve_survival_endpoint(endpoint)
+    dataset_name = str(dataset).strip().upper()
     output_dir = Path(output_dir).expanduser().resolve()
-    output_dir.mkdir(parents=True, exist_ok=True)
     study_path, params_path = resolve_artifact_paths(output_dir, study_db, best_params)
     if device:
         torch_device = torch.device(device)
@@ -571,7 +580,7 @@ def run_survival_search(
 
     set_seed(seed)
     config = _survival_base_config(
-        dataset=dataset,
+        dataset=dataset_name,
         endpoint=endpoint,
         seed=seed,
         epochs=max_epochs,
@@ -582,12 +591,16 @@ def run_survival_search(
     )
     patient_ids, survival_df, clinical_df = load_aligned_patient_ids(config)
     event_column, _time_column = survival_endpoint_columns(endpoint)
-    events = survival_df.loc[list(patient_ids), event_column].to_numpy(dtype=float)
-    if set(np.unique(events)) != {0.0, 1.0}:
+    events = survival_df.loc[list(patient_ids), event_column].to_numpy(
+        dtype=float, na_value=np.nan
+    )
+    if set(np.unique(events[np.isfinite(events)])) != {0.0, 1.0} or not np.isfinite(events).all():
         raise ValueError(
             f"Cox search for {endpoint} needs both events and censored patients. "
             f"Found event values {sorted(set(events.tolist()))}."
         )
+
+    output_dir.mkdir(parents=True, exist_ok=True)
 
     def _build_split() -> Dict[str, List[str]]:
         train_ids, val_ids, test_ids = make_survival_holdout(
@@ -612,7 +625,11 @@ def run_survival_search(
         n_objective_seeds=N_OBJECTIVE_SEEDS,
         build_split=_build_split,
         required_keys=_SURVIVAL_HOLDOUT_KEYS,
-        expected_fields={"task": "survival", "endpoint": endpoint},
+        expected_fields={
+            "task": "survival",
+            "endpoint": endpoint,
+            "dataset": dataset_name,
+        },
     )
     train_list = [str(patient_id) for patient_id in holdout_payload["train_patient_ids"]]
     val_list = [str(patient_id) for patient_id in holdout_payload["val_patient_ids"]]
@@ -622,7 +639,7 @@ def run_survival_search(
 
     log(
         verbosity,
-        f"Dataset: {dataset} task=survival endpoint={endpoint} "
+        f"Dataset: {dataset_name} task=survival endpoint={endpoint} "
         f"objective={SURVIVAL_OBJECTIVE_NAME}",
         min_level=0,
     )
@@ -647,7 +664,7 @@ def run_survival_search(
     study = create_study(
         study_path,
         seed=seed,
-        study_name=f"{dataset.lower()}_{endpoint.lower()}_survival",
+        study_name=f"{dataset_name.lower()}_{endpoint.lower()}_survival",
     )
 
     def objective(trial):
@@ -739,7 +756,7 @@ def run_survival_search(
     best = study.best_trial
     resolved = dict(best.user_attrs.get("resolved", {}))
     payload: Dict[str, Any] = {
-        "dataset": dataset,
+        "dataset": dataset_name,
         "task": "survival",
         "endpoint": endpoint,
         "objective": SURVIVAL_OBJECTIVE_NAME,
