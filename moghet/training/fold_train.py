@@ -51,23 +51,71 @@ def _saved_training_hparams(config: Dict[str, Any]) -> Dict[str, float]:
     }
 
 
+def _fold_has_training_artifacts(fold_output_dir: str) -> bool:
+    """True when a fold already wrote a checkpoint, model params, or result."""
+    return any(
+        osp.exists(osp.join(fold_output_dir, name))
+        for name in ("checkpoint.pt", "model_params.json", "fold_result.json")
+    )
+
+
+def _legacy_training_hparams(fold_output_dir: str) -> Dict[str, float]:
+    """Recover lr, weight decay, and dropout from pre-flag fold artifacts."""
+    recovered: Dict[str, float] = {}
+    params_path = osp.join(fold_output_dir, "model_params.json")
+    if osp.exists(params_path):
+        with open(params_path, "r") as handle:
+            params = json.load(handle)
+        recovered["dropout"] = float(params.get("dropout_rate", 0.3))
+    checkpoint_path = osp.join(fold_output_dir, "checkpoint.pt")
+    if osp.exists(checkpoint_path):
+        checkpoint = torch.load(
+            checkpoint_path, map_location="cpu", weights_only=False
+        )
+        groups = (checkpoint.get("optimizer_state_dict") or {}).get("param_groups") or []
+        if groups:
+            recovered["lr"] = float(groups[0]["lr"])
+            recovered["weight_decay"] = float(groups[0].get("weight_decay", 0.0))
+    return recovered
+
+
 def assert_resume_training_hparams(fold_output_dir: str, config: Dict[str, Any]) -> None:
     """Refuse a resume whose saved fold hyperparameters disagree with ``config``."""
     split_path = osp.join(fold_output_dir, "split_info.json")
-    if not osp.exists(split_path):
-        return
-    with open(split_path, "r") as handle:
-        saved = json.load(handle)
+    saved: Dict[str, Any] = {}
+    if osp.exists(split_path):
+        with open(split_path, "r") as handle:
+            saved = json.load(handle)
     expected = _saved_training_hparams(config)
+    artifacts = _fold_has_training_artifacts(fold_output_dir)
+    recovered = _legacy_training_hparams(fold_output_dir) if artifacts else {}
     problems = []
+    missing = []
     for key, value in expected.items():
-        if key not in saved:
+        if key in saved and saved.get(key) is not None:
+            saved_value = saved.get(key)
+        elif key in recovered:
+            saved_value = recovered[key]
+        elif artifacts:
+            missing.append(key)
             continue
-        saved_value = saved.get(key)
-        if saved_value is None or not np.isclose(
-            float(saved_value), value, rtol=0.0, atol=1e-12
+        else:
+            continue
+        try:
+            saved_number = float(saved_value)
+        except (TypeError, ValueError):
+            problems.append(f"{key} saved={saved_value} requested={value}")
+            continue
+        if not np.isfinite(saved_number) or not np.isclose(
+            saved_number, value, rtol=0.0, atol=1e-12
         ):
             problems.append(f"{key} saved={saved_value} requested={value}")
+    if missing:
+        raise ValueError(
+            "Refusing to resume because the saved fold is missing "
+            + ", ".join(missing)
+            + f" in {fold_output_dir}"
+        )
     if problems:
         raise ValueError(
             "Refusing to resume because the saved fold hyperparameters do not "
@@ -541,17 +589,21 @@ def save_fold_splits(
     fold_splits: Sequence[Dict[str, Any]],
     endpoint: Optional[str] = None,
     config: Optional[Dict[str, Any]] = None,
+    overwrite: bool = True,
 ) -> None:
     """Write split_info.json under each fold_* directory before training starts."""
     for split in fold_splits:
         fold_dir = osp.join(output_dir, f"fold_{split['fold']}")
         os.makedirs(fold_dir, exist_ok=True)
+        split_path = osp.join(fold_dir, "split_info.json")
+        if not overwrite and osp.exists(split_path):
+            continue
         payload = dict(split)
         if endpoint is not None:
             payload["endpoint"] = endpoint
         if config is not None:
             payload.update(_saved_training_hparams(config))
-        with open(osp.join(fold_dir, "split_info.json"), "w") as f:
+        with open(split_path, "w") as f:
             json.dump(payload, f, indent=2)
 
 
@@ -620,6 +672,8 @@ def train_one_fold(
     fold_output_dir = osp.join(config["output_dir"], f"fold_{fold}")
     os.makedirs(fold_output_dir, exist_ok=True)
 
+    if resume:
+        assert_resume_training_hparams(fold_output_dir, config)
     if resume and fold_is_complete(config["output_dir"], fold):
         result = load_fold_result(config["output_dir"], fold)
         log(
@@ -629,8 +683,6 @@ def train_one_fold(
             min_level=0,
         )
         return result
-    if resume:
-        assert_resume_training_hparams(fold_output_dir, config)
 
     set_seed(config["random_state"] + fold)
 
@@ -958,6 +1010,8 @@ def _train_classification_fold(
     fold_output_dir = osp.join(config["output_dir"], f"fold_{fold}")
     os.makedirs(fold_output_dir, exist_ok=True)
 
+    if resume:
+        assert_resume_training_hparams(fold_output_dir, config)
     if resume and fold_is_complete(config["output_dir"], fold):
         result = load_fold_result(config["output_dir"], fold)
         log(
@@ -967,8 +1021,6 @@ def _train_classification_fold(
             min_level=0,
         )
         return result
-    if resume:
-        assert_resume_training_hparams(fold_output_dir, config)
 
     set_seed(config["random_state"] + fold)
 

@@ -424,12 +424,13 @@ def main() -> None:
             json.dump(fold_splits, f, indent=2)
         log(verbosity, f"Wrote CV splits to {schedule_path}", min_level=0)
     else:
-        # Ensure per-fold split_info.json files exist
+        # Ensure per-fold split_info.json files exist without rewriting a resume
         save_fold_splits(
             config["output_dir"],
             fold_splits,
             endpoint=config.get("endpoint"),
             config=config,
+            overwrite=False,
         )
 
     t0 = time.time()

@@ -28,13 +28,13 @@ if project_root not in sys.path:
 
 from training.fold_train import (
     aggregate_cv_results,
+    assert_resume_training_hparams,
     build_config,
     load_aligned_patient_ids,
     load_classification_samples,
     load_cv_splits,
     prepare_cv_splits,
     save_fold_splits,
-    assert_resume_training_hparams,
     set_seed,
     train_one_fold,
 )
@@ -261,6 +261,7 @@ def main() -> None:
             fold_splits,
             endpoint=config.get("endpoint"),
             config=config,
+            overwrite=False,
         )
 
     for split in fold_splits:
