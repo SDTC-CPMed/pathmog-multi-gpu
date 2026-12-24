@@ -42,6 +42,87 @@ from training.loss import bce_pos_weight_from_labels
 from training.verbosity import log
 
 
+def _saved_training_hparams(config: Dict[str, Any]) -> Dict[str, float]:
+    """Return the learning rate, weight decay, and dropout stored for a fold."""
+    return {
+        "lr": float(config["lr"]),
+        "weight_decay": float(config.get("weight_decay", 0.0)),
+        "dropout": float(config["model_params"].get("dropout_rate", 0.3)),
+    }
+
+
+def _fold_has_training_artifacts(fold_output_dir: str) -> bool:
+    """True when a fold already wrote a checkpoint, model params, or result."""
+    return any(
+        osp.exists(osp.join(fold_output_dir, name))
+        for name in ("checkpoint.pt", "model_params.json", "fold_result.json")
+    )
+
+
+def _legacy_training_hparams(fold_output_dir: str) -> Dict[str, float]:
+    """Recover lr, weight decay, and dropout from pre-flag fold artifacts."""
+    recovered: Dict[str, float] = {}
+    params_path = osp.join(fold_output_dir, "model_params.json")
+    if osp.exists(params_path):
+        with open(params_path, "r") as handle:
+            params = json.load(handle)
+        recovered["dropout"] = float(params.get("dropout_rate", 0.3))
+    checkpoint_path = osp.join(fold_output_dir, "checkpoint.pt")
+    if osp.exists(checkpoint_path):
+        checkpoint = torch.load(
+            checkpoint_path, map_location="cpu", weights_only=False
+        )
+        groups = (checkpoint.get("optimizer_state_dict") or {}).get("param_groups") or []
+        if groups:
+            recovered["lr"] = float(groups[0]["lr"])
+            recovered["weight_decay"] = float(groups[0].get("weight_decay", 0.0))
+    return recovered
+
+
+def assert_resume_training_hparams(fold_output_dir: str, config: Dict[str, Any]) -> None:
+    """Refuse a resume whose saved fold hyperparameters disagree with ``config``."""
+    split_path = osp.join(fold_output_dir, "split_info.json")
+    saved: Dict[str, Any] = {}
+    if osp.exists(split_path):
+        with open(split_path, "r") as handle:
+            saved = json.load(handle)
+    expected = _saved_training_hparams(config)
+    artifacts = _fold_has_training_artifacts(fold_output_dir)
+    recovered = _legacy_training_hparams(fold_output_dir) if artifacts else {}
+    problems = []
+    missing = []
+    for key, value in expected.items():
+        if key in saved and saved.get(key) is not None:
+            saved_value = saved.get(key)
+        elif key in recovered:
+            saved_value = recovered[key]
+        elif artifacts:
+            missing.append(key)
+            continue
+        else:
+            continue
+        try:
+            saved_number = float(saved_value)
+        except (TypeError, ValueError):
+            problems.append(f"{key} saved={saved_value} requested={value}")
+            continue
+        if not np.isfinite(saved_number) or not np.isclose(
+            saved_number, value, rtol=0.0, atol=1e-12
+        ):
+            problems.append(f"{key} saved={saved_value} requested={value}")
+    if missing:
+        raise ValueError(
+            "Refusing to resume because the saved fold is missing "
+            + ", ".join(missing)
+            + f" in {fold_output_dir}"
+        )
+    if problems:
+        raise ValueError(
+            "Refusing to resume because the saved fold hyperparameters do not "
+            "match this run: " + "; ".join(problems)
+        )
+
+
 def set_seed(seed: int) -> None:
     """Set RNG seeds for reproducibility within a process."""
     np.random.seed(seed)
@@ -239,6 +320,8 @@ def build_config(
     pos_weight: Optional[float] = None,
     cls_dirname: Optional[str] = None,
     endpoint: str = "OS",
+    weight_decay: float = 0.0,
+    dropout: float = 0.3,
 ) -> Dict[str, Any]:
     """
     Build the training config dict shared by trainers.
@@ -271,6 +354,12 @@ def build_config(
         ignores the endpoint and keeps its current output directory names.
         A survival endpoint other than ``OS`` is appended to the results
         suffix so a PFI run cannot overwrite an OS run.
+    weight_decay : float, default=0.0
+        Adam weight decay. Must be finite, at least 0, and no larger than
+        ``lr``.
+    dropout : float, default=0.3
+        Dropout rate stored as ``model_params['dropout_rate']``. Must be in
+        ``[0, 1)``.
     """
     if task not in _TASKS:
         raise ValueError(
@@ -286,6 +375,20 @@ def build_config(
         pos_weight = float(pos_weight)
         if not np.isfinite(pos_weight) or pos_weight <= 0:
             raise ValueError("pos_weight must be a positive finite number")
+    lr = float(lr)
+    if not np.isfinite(lr) or lr <= 0:
+        raise ValueError(f"lr must be positive and finite, got {lr}")
+    weight_decay = float(weight_decay)
+    if not np.isfinite(weight_decay) or weight_decay < 0:
+        raise ValueError(f"weight_decay must be >= 0, got {weight_decay}")
+    if weight_decay > lr:
+        raise ValueError(
+            "weight_decay must be <= lr so a bad random start can still move, "
+            f"got weight_decay={weight_decay} lr={lr}"
+        )
+    dropout = float(dropout)
+    if not np.isfinite(dropout) or not 0.0 <= dropout < 1.0:
+        raise ValueError(f"dropout must be in [0, 1), got {dropout}")
 
     resolved_dirname = resolve_cls_dirname(task, cls_dirname)
     if resolved_dirname is not None:
@@ -329,7 +432,7 @@ def build_config(
         "accumulation_steps": int(accumulation_steps),
         "amp": amp,
         "pos_weight": pos_weight,
-        "weight_decay": 0.0,
+        "weight_decay": weight_decay,
         "smoke_test": smoke_test,
         "model_params": {
             "num_pathways": num_pathways,
@@ -340,6 +443,7 @@ def build_config(
             "inter_attention_hidden_channels": 128,
             "clinical_hidden_channels": 32,
             "final_hidden_channels": 64,
+            "dropout_rate": dropout,
             "task": task,
         },
         "early_stopping": {
@@ -484,15 +588,22 @@ def save_fold_splits(
     output_dir: str,
     fold_splits: Sequence[Dict[str, Any]],
     endpoint: Optional[str] = None,
+    config: Optional[Dict[str, Any]] = None,
+    overwrite: bool = True,
 ) -> None:
     """Write split_info.json under each fold_* directory before training starts."""
     for split in fold_splits:
         fold_dir = osp.join(output_dir, f"fold_{split['fold']}")
         os.makedirs(fold_dir, exist_ok=True)
+        split_path = osp.join(fold_dir, "split_info.json")
+        if not overwrite and osp.exists(split_path):
+            continue
         payload = dict(split)
         if endpoint is not None:
             payload["endpoint"] = endpoint
-        with open(osp.join(fold_dir, "split_info.json"), "w") as f:
+        if config is not None:
+            payload.update(_saved_training_hparams(config))
+        with open(split_path, "w") as f:
             json.dump(payload, f, indent=2)
 
 
@@ -561,6 +672,8 @@ def train_one_fold(
     fold_output_dir = osp.join(config["output_dir"], f"fold_{fold}")
     os.makedirs(fold_output_dir, exist_ok=True)
 
+    if resume:
+        assert_resume_training_hparams(fold_output_dir, config)
     if resume and fold_is_complete(config["output_dir"], fold):
         result = load_fold_result(config["output_dir"], fold)
         log(
@@ -708,6 +821,7 @@ def train_one_fold(
         "val_patient_ids": val_patient_ids.tolist(),
         "test_patient_ids": test_patient_ids.tolist(),
         "device": str(device),
+        **_saved_training_hparams(config),
     }
     with open(osp.join(fold_output_dir, "split_info.json"), "w") as f:
         json.dump(split_info, f, indent=2)
@@ -896,6 +1010,8 @@ def _train_classification_fold(
     fold_output_dir = osp.join(config["output_dir"], f"fold_{fold}")
     os.makedirs(fold_output_dir, exist_ok=True)
 
+    if resume:
+        assert_resume_training_hparams(fold_output_dir, config)
     if resume and fold_is_complete(config["output_dir"], fold):
         result = load_fold_result(config["output_dir"], fold)
         log(
@@ -1008,6 +1124,7 @@ def _train_classification_fold(
         "device": str(device),
         "pos_weight": pos_weight,
         "pos_weight_source": pos_weight_source,
+        **_saved_training_hparams(config),
     }
     with open(osp.join(fold_output_dir, "split_info.json"), "w") as f:
         json.dump(split_info, f, indent=2)

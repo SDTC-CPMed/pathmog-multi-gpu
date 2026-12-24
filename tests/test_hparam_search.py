@@ -195,7 +195,7 @@ def test_apply_trial_params_keeps_frozen_widths(tmp_path):
     assert updated["pos_weight"] == pytest.approx(0.4)
     assert updated["task"] == "classification"
     assert updated["loss"] == "bce_with_logits"
-    assert cfg["model_params"].get("dropout_rate") is None
+    assert cfg["model_params"]["dropout_rate"] == pytest.approx(0.3)
 
     leaked = dict(params)
     leaked["gnn_hidden_channels"] = 32

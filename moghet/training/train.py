@@ -28,6 +28,7 @@ if project_root not in sys.path:
 
 from training.fold_train import (
     aggregate_cv_results,
+    assert_resume_training_hparams,
     build_config,
     load_aligned_patient_ids,
     load_classification_samples,
@@ -58,6 +59,18 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--epochs", type=int, default=200, help="Maximum training epochs")
     parser.add_argument("--batch-size", type=int, default=32, help="Batch size")
     parser.add_argument("--lr", type=float, default=1e-4, help="Learning rate")
+    parser.add_argument(
+        "--weight-decay",
+        type=float,
+        default=0.0,
+        help="Adam weight decay (default 0). Must be <= --lr.",
+    )
+    parser.add_argument(
+        "--dropout",
+        type=float,
+        default=0.3,
+        help="Model dropout rate (default 0.3). Must be in [0, 1).",
+    )
     parser.add_argument("--n-folds", type=int, default=5, help="Number of cross-validation folds")
     parser.add_argument("--patience", type=int, default=20, help="Early stopping patience")
     parser.add_argument(
@@ -169,6 +182,8 @@ def main() -> None:
         epochs=args.epochs,
         batch_size=args.batch_size,
         lr=args.lr,
+        weight_decay=args.weight_decay,
+        dropout=args.dropout,
         n_folds=args.n_folds,
         patience=args.patience,
         smoke_test=args.smoke_test,
@@ -188,6 +203,12 @@ def main() -> None:
         cls_dir = osp.basename(osp.dirname(config["data_path"]))
         log(verbosity, f"Classification directory: {cls_dir}", min_level=0)
     log(verbosity, f"Output directory: {config['output_dir']}", min_level=0)
+    log(
+        verbosity,
+        f"lr={config['lr']} weight_decay={config['weight_decay']} "
+        f"dropout={config['model_params']['dropout_rate']}",
+        min_level=0,
+    )
 
     all_patient_ids = None
     if config["task"] == "classification":
@@ -204,6 +225,9 @@ def main() -> None:
         fold_splits = load_cv_splits(config["output_dir"])
         if fold_splits is not None:
             log(verbosity, f"Loaded existing CV splits from {schedule_path}", min_level=0)
+            for split in fold_splits:
+                fold_dir = osp.join(config["output_dir"], f"fold_{split['fold']}")
+                assert_resume_training_hparams(fold_dir, config)
         else:
             log(
                 verbosity,
@@ -227,6 +251,7 @@ def main() -> None:
             config["output_dir"],
             fold_splits,
             endpoint=config.get("endpoint"),
+            config=config,
         )
         with open(schedule_path, "w") as f:
             json.dump(fold_splits, f, indent=2)
@@ -235,6 +260,8 @@ def main() -> None:
             config["output_dir"],
             fold_splits,
             endpoint=config.get("endpoint"),
+            config=config,
+            overwrite=False,
         )
 
     for split in fold_splits:
