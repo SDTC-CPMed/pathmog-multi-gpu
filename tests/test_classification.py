@@ -398,13 +398,13 @@ def test_prepare_classification_trains_on_cpu_without_assay_leakage(tmp_path):
             "clinical_hidden_channels": 4,
             "final_hidden_channels": 4,
             "pathway_embedding_dim": 4,
+            "dropout_rate": 0.0,
         }
     )
     torch.manual_seed(0)
     model = HierarchicalGNNModel(
         metadata=metadata,
         clinical_in_features=1,
-        dropout_rate=0.0,
         **params,
     )
     optimizer = torch.optim.Adam(model.parameters(), lr=1e-2)
